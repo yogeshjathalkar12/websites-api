@@ -3,7 +3,7 @@ billing_router.py — Razorpay Standard Checkout integration.
 
 Two purchase flows live here:
 
-  1. Pro plan upgrade (original flow)
+  1. Pro plan upgrade (original flow) -- CLOSED, see PRO_CHECKOUT_OPEN
        POST /create-order        -> order for the flat PRO_PLAN_PRICE_INR
        POST /verify-payment      -> verifies signature, sets plan=Pro,
                                      credits/total_credits = PRO_PLAN_CREDITS
@@ -30,6 +30,7 @@ default key.
 
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 import razorpay
@@ -49,6 +50,15 @@ log = logging.getLogger("billing_router")
 PRO_PLAN_PRICE_INR = 4999
 PRO_PLAN_PRICE_PAISE = PRO_PLAN_PRICE_INR * 100
 PRO_PLAN_CREDITS = 500
+
+# The online Pro checkout is CLOSED (2026-11-27): the plans changed and this one-time Rs 4,999 purchase is no longer sold.
+# /create-order refuses; /verify-payment only still completes a payment for an order made just before the closing (see below).
+PRO_CHECKOUT_OPEN = False
+CHECKOUT_CLOSED_MESSAGE = (
+    "Online upgrade is closed while we move to new plans. See https://shoonyaorigins.com/ventures/raptor/pricing/ "
+    "or email contact@shoonyaorigins.com and we will set you up."
+)
+ORDER_VALID_SECONDS = 24 * 3600   # a payment must belong to an order made in the last day
 
 # ── Top-up packs (Pro users only) ───────────────────────────────────
 # Priced below the Pro plan's implied ~Rs 10/credit rate as a loyalty
@@ -97,6 +107,8 @@ def billing_status():
 def create_order(user_id: str = Depends(get_current_user)):
     """Creates a Razorpay order for the Pro plan. Costs no credits --
     this is a checkout step, not a tool usage."""
+    if not PRO_CHECKOUT_OPEN:
+        raise HTTPException(status_code=410, detail=CHECKOUT_CLOSED_MESSAGE)
     if not razorpay_client:
         raise HTTPException(
             status_code=500,
@@ -146,10 +158,36 @@ def verify_payment(payload: VerifyPaymentRequest, user_id: str = Depends(get_cur
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Verification failed: {e}")
 
+    # A valid signature only says "this payment belongs to this order". It must also be a Pro upgrade order (not a
+    # credit top-up), of the right amount, recent, and not used before - otherwise one payment could be sent here again
+    # and again to refill the credits, or a Rs 700 top-up could be turned into the whole Pro allowance.
+    try:
+        order = razorpay_client.order.fetch(payload.razorpay_order_id)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not look up order: {e}")
+    notes = order.get("notes") or {}
+    if notes.get("type") != "pro_upgrade" or order.get("amount") != PRO_PLAN_PRICE_PAISE:
+        raise HTTPException(status_code=400, detail="This order is not a Pro upgrade.")
+    if time.time() - float(order.get("created_at") or 0) > ORDER_VALID_SECONDS:
+        raise HTTPException(status_code=410, detail=CHECKOUT_CLOSED_MESSAGE)
+
     # The plan lives on the organization's credit row (keyed by the org id,
     # which stays fixed even if ownership is transferred) - for a solo
     # account that is simply the user's own row, exactly as before.
     billing_id = _billing_user_id(user_id, require_owner=True)
+
+    # Claim the payment first: payment_id is the primary key of raptor_topups, so a second use fails here.
+    try:
+        supabase.table("raptor_topups").insert({
+            "payment_id": payload.razorpay_payment_id,
+            "user_id": billing_id,
+            "credits": PRO_PLAN_CREDITS,
+        }).execute()
+    except Exception as e:
+        if "23505" in str(e) or "duplicate key" in str(e).lower():
+            return {"status": "success", "message": "Payment already processed.", "credits": PRO_PLAN_CREDITS}
+        raise HTTPException(status_code=502, detail=f"Could not record the payment: {e}. Contact support with this order ID: {payload.razorpay_order_id}")
+
     try:
         supabase.table("raptor_users").update({
             "plan": "Pro",
@@ -157,6 +195,10 @@ def verify_payment(payload: VerifyPaymentRequest, user_id: str = Depends(get_cur
             "credits": PRO_PLAN_CREDITS,
         }).eq("user_id", billing_id).execute()
     except Exception as e:
+        try:                                    # release the claim so the same payment can be tried again
+            supabase.table("raptor_topups").delete().eq("payment_id", payload.razorpay_payment_id).execute()
+        except Exception:
+            log.error(f"Could not release payment {payload.razorpay_payment_id} after a failed upgrade")
         # Signature is verified at this point -- the payment is real.
         # A DB write failure here needs a human to reconcile, not a
         # silent swallow, so we surface it distinctly from a bad signature.
