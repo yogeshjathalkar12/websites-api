@@ -13,15 +13,16 @@ What each trigger_type checks:
                        never had one logged, but only once they've existed
                        long enough (a lead added minutes ago doesn't
                        immediately count as "gone quiet")
-  deal_stalled      -> open deals (lead/meeting/negotiation) that haven't
-                       moved in >= trigger_days
-  deal_won          -> deals sitting at stage='won', fired exactly once
-                       per deal, ever
+  deal_stalled      -> deals in one of the organization's open stages that
+                       haven't moved in >= trigger_days
+  deal_won          -> deals in one of its won stages that were closed since
+                       the rule was created, fired exactly once per deal
 
 ...and one of three actions per match:
   log_note        -> inserts an 'interactions' row (type='note') and bumps
                       the contact's last_interaction_at
-  create_reminder -> inserts a 'reminders' row
+  create_reminder -> adds a task, due now, for whoever the contact or deal is
+                      assigned to (it shows under Tasks)
   webhook         -> POSTs a small JSON payload to action_webhook_url
                       (e.g. a Zapier/Make hook that actually sends email)
 
@@ -159,6 +160,19 @@ def _already_ran_recently(automation_id: str, contact_id: Optional[str], deal_id
 
 
 # ── Finding targets ──────────────────────────────────────────────────
+# The stages an organization has when it never changed them (raptor-app/src/lib/pipelineStages.ts).
+DEFAULT_STAGE_KEYS = {"open": ["lead", "meeting", "negotiation"], "won": ["won"]}
+
+
+def _stage_keys(owner_id: str, kind: str) -> list:
+    """The keys of one organization's stages of a kind ('open' or 'won'). A company renames and adds stages, so the keys are read
+    from its pipeline. One that has no stages saved yet uses the defaults. A failed read raises: guessing could act on the wrong deals."""
+    rows = supabase.table("pipeline_stages").select("key, type").eq("owner_id", owner_id).execute().data or []
+    if not rows:
+        return list(DEFAULT_STAGE_KEYS[kind])
+    return [r["key"] for r in rows if r.get("type") == kind]
+
+
 def _find_quiet_contacts(rule: dict, cutoff: str) -> list:
     """hot/active contacts who've gone quiet for >= trigger_days -- including
     contacts that have never had a first interaction logged, but only once
@@ -166,7 +180,7 @@ def _find_quiet_contacts(rule: dict, cutoff: str) -> list:
     shouldn't immediately get flagged as having "gone quiet")."""
     resp = (
         supabase.table("contacts")
-        .select("id, owner_id, name, status, last_interaction_at, created_at")
+        .select("id, owner_id, name, status, last_interaction_at, created_at, assignee_id")
         .eq("owner_id", rule["owner_id"])
         .in_("status", ["hot", "active"])
         .or_(f"last_interaction_at.lt.{cutoff},last_interaction_at.is.null")
@@ -189,11 +203,14 @@ def _find_stalled_deals(rule: dict, cutoff: str) -> list:
     """open deals stuck in the same stage for >= trigger_days. Whitelisting the
     in-progress stages (rather than excluding won/lost) means a future stage
     that isn't really "in progress" won't accidentally count as stalled."""
+    open_keys = _stage_keys(rule["owner_id"], "open")
+    if not open_keys:
+        return []
     resp = (
         supabase.table("deals")
-        .select("id, owner_id, title, stage, value, updated_at, contact_id, company_id")
+        .select("id, owner_id, title, stage, value, updated_at, contact_id, company_id, assignee_id")
         .eq("owner_id", rule["owner_id"])
-        .in_("stage", ["lead", "meeting", "negotiation"])
+        .in_("stage", open_keys)
         .lt("updated_at", cutoff)
         .limit(MAX_TARGETS_PER_RULE)
         .execute()
@@ -202,16 +219,21 @@ def _find_stalled_deals(rule: dict, cutoff: str) -> list:
 
 
 def _find_won_deals(rule: dict) -> list:
-    """deals currently marked won -- de-duped against automation_runs, not a time window."""
-    resp = (
+    """deals won since the rule was created -- de-duped against automation_runs, not a time window. Deals won before there was a rule
+    (or imported already won, with no close date) are left alone: switching a rule on must not act on the whole history at once."""
+    won_keys = _stage_keys(rule["owner_id"], "won")
+    if not won_keys:
+        return []
+    query = (
         supabase.table("deals")
-        .select("id, owner_id, title, stage, value, closed_at, contact_id, company_id")
+        .select("id, owner_id, title, stage, value, closed_at, contact_id, company_id, assignee_id")
         .eq("owner_id", rule["owner_id"])
-        .eq("stage", "won")
-        .limit(MAX_TARGETS_PER_RULE)
-        .execute()
+        .in_("stage", won_keys)
     )
-    return resp.data or []
+    if rule.get("created_at"):
+        query = query.gte("closed_at", rule["created_at"])
+    resp = query.order("closed_at", desc=True).limit(MAX_TARGETS_PER_RULE).execute()
+    return [{**d, "is_won": True} for d in (resp.data or [])]
 
 
 # ── Executing actions ────────────────────────────────────────────────
@@ -221,7 +243,7 @@ def _render_message(template: Optional[str], target_type: str, target: dict) -> 
     if target_type == "contact":
         return f"Automated follow-up: {target.get('name', 'this contact')} has gone quiet."
     title = target.get("title", "this deal")
-    if target.get("stage") == "won":
+    if target.get("is_won"):
         return f"Deal won: {title}."
     return f"Deal stalled: {title} hasn't moved stage in a while."
 
@@ -254,14 +276,15 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
 
     elif rule["action_type"] == "create_reminder":
         try:
-            supabase.table("reminders").insert({
-                "owner_id": owner_id, "automation_id": rule["id"],
-                "contact_id": contact_id, "deal_id": deal_id, "message": message,
+            supabase.table("tasks").insert({
+                "owner_id": owner_id, "assignee_id": target.get("assignee_id") or owner_id,
+                "contact_id": contact_id, "deal_id": deal_id, "title": message[:200],
+                "notes": f'{label}. Added by the automation "{rule.get("name") or "unnamed"}".', "due_at": _utcnow_iso(),
             }).execute()
         except Exception:
             logger.exception("create_reminder failed for automation %s / target %s", rule["id"], target.get("id"))
             return None
-        action_taken = f"Created a reminder for {label}"
+        action_taken = f"Added a task for {label}"
 
     elif rule["action_type"] == "webhook":
         url = (rule.get("action_webhook_url") or "").strip()
@@ -357,8 +380,9 @@ def run_automations(
     _verify_secret(x_automation_secret)
     _require_supabase()
 
-    resp = supabase.table("automations").select("*").eq("is_active", True).execute()
-    rules = resp.data or []
+    # A rule is on unless its switch (`enabled`) was turned off: the same reading the CRM screen uses.
+    resp = supabase.table("automations").select("*").execute()
+    rules = [r for r in (resp.data or []) if r.get("enabled") is not False]
 
     summary = {
         "rules_checked": len(rules), "rules_fired": 0, "actions_taken": 0,
