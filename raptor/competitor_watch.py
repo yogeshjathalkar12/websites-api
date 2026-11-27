@@ -127,7 +127,7 @@ def differences(old: list, new: list, home: bool):
 
 def _digest_of(*parts) -> str:
     # the same rule as the PC app (raptor/competitor/cloud.py), so the same change seen by both is one entry
-    return hashlib.sha1("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()
+    return hashlib.sha1("|".join(str(p) for p in parts).encode("utf-8"), usedforsecurity=False).hexdigest()   # only spots repeats
 
 
 def finding(page: str, url: str, old: list, new: list) -> Optional[dict]:
@@ -268,7 +268,7 @@ def _watch_one(competitor: dict, known: dict, robots: dict, summary: dict, now: 
             summary["failed"] += 1
             row.update(failures=(before or {}).get("failures", 0) + 1, hash=(before or {}).get("hash", ""), lines=(before or {}).get("lines", []))
         else:
-            fingerprint = hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()
+            fingerprint = hashlib.sha1("\n".join(lines).encode("utf-8"), usedforsecurity=False).hexdigest()
             row.update(failures=0, hash=fingerprint, lines=lines)
             if page == "home":
                 queue.extend(_pages_of(competitor, links).items())
