@@ -18,7 +18,7 @@ from typing import Optional
 import requests
 from fastapi import APIRouter, Depends, HTTPException
 
-from .utility.raptor_auth import get_current_user
+from .utility.raptor_auth import get_current_user, require_feature
 
 log = logging.getLogger("raptor_search")
 
@@ -63,6 +63,8 @@ def search(query: str, location: Optional[str] = None, gl: Optional[str] = None,
     if not key:
         raise HTTPException(status_code=500, detail="Search is not set up on the server yet.")
 
+    # searches cost money: only plans with the desktop engine (and the earlier plans) may make them
+    require_feature(user_id, "desktop_engine", "Prospect search is part of Raptor Core and above. See https://shoonyaorigins.com/ventures/raptor/pricing/")
     _check_limits(user_id, time.monotonic())
 
     try:

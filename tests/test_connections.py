@@ -252,7 +252,7 @@ def test_only_people_allowed_to_manage_connections_can_connect(world):
 def test_connecting_needs_the_pro_plan(world):
     with pytest.raises(HTTPException) as err:
         _connect(user='other')
-    assert err.value.status_code == 403 and 'Pro' in err.value.detail
+    assert err.value.status_code == 403 and 'paid plans' in err.value.detail
     assert world.tables.get('connections', []) == []
 
 

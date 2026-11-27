@@ -69,7 +69,7 @@ def _member(user_id: str, need_manage: bool = False) -> str:
         org_id = row["org_id"]
     else:
         org_id = user_id
-    require_pro(user_id, "Text messages are part of the Pro plan. Upgrade to Pro to use them.")
+    require_pro(user_id, "Text messages are part of the paid plans (Reach and up).")
     return org_id
 
 

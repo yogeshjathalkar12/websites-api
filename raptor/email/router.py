@@ -183,7 +183,7 @@ RISKS_STATEMENT = (
     "the US). Raptor does not check whether recipients have agreed to hear from me. Gmail, "
     "Microsoft or my mail host can limit or suspend my mailbox if it sends unwanted mail."
 )
-PRO_MESSAGE = ("Email automation is part of the Pro plan. Upgrade to Pro to connect your own mailbox.")
+PRO_MESSAGE = ("Email automation is part of the paid plans (Reach and up). See the pricing page to connect your own mailbox.")
 
 
 def _require_pro(user_id: str) -> None:

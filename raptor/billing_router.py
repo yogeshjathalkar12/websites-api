@@ -38,6 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 # Same shared auth/credit module every other tool router uses.
+from .utility import plans
 from .utility.raptor_auth import _billing_user_id, get_current_user, supabase
 from .utility.notifications import send_notification
 
@@ -248,7 +249,7 @@ def create_topup_order(payload: CreateTopupOrderRequest, user_id: str = Depends(
     try:
         user_row = (
             supabase.table("raptor_users")
-            .select("plan")
+            .select("*")
             .eq("user_id", billing_id)
             .single()
             .execute()
@@ -256,11 +257,10 @@ def create_topup_order(payload: CreateTopupOrderRequest, user_id: str = Depends(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Could not verify your plan: {e}")
 
-    current_plan = (user_row.data or {}).get("plan", "Free")
-    if current_plan.lower() != "pro":
+    if plans.entitlements(user_row.data)["key"] == "free":
         raise HTTPException(
             status_code=403,
-            detail="Credit top-ups are only available on the Pro plan. Upgrade to Pro first.",
+            detail="Credit top-ups are only available on a paid plan.",
         )
 
     data = {

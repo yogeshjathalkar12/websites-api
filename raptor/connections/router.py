@@ -84,7 +84,7 @@ def _manager(user_id: str) -> str:
     org_id, can_manage = _org(user_id)
     if not can_manage:
         raise HTTPException(status_code=403, detail="You need the permission to manage automations to change connections.")
-    require_pro(user_id, "Connections are part of the Pro plan. Upgrade to Pro to connect channels.")
+    require_pro(user_id, "Connections are part of the paid plans (Reach and up).")
     return org_id
 
 
@@ -580,7 +580,7 @@ def disconnect(connection_id: str, user_id: str = Depends(get_current_user)):
 @router.post("/{connection_id}/sync")
 def sync_now(connection_id: str, user_id: str = Depends(get_current_user)):
     org_id, _ = _org(user_id)
-    require_pro(user_id, "Connections are part of the Pro plan. Upgrade to Pro to connect channels.")
+    require_pro(user_id, "Connections are part of the paid plans (Reach and up).")
     connection = _owned(org_id, connection_id)
     if connection["status"] == "paused":
         raise HTTPException(status_code=409, detail="This connection is paused. Resume it first.")

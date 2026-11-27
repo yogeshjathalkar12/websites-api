@@ -38,6 +38,8 @@ import jwt as pyjwt
 from jwt import PyJWKClient
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 
+from raptor.utility import plans
+
 log = logging.getLogger("raptor-relay")
 
 # Same Supabase project the Raptor desktop/mobile apps use. Falls back to
@@ -91,8 +93,8 @@ def _verify_token(token: str, client_id: str) -> dict:
     if status in ("removed", "invited"):
         raise ValueError("Your access to this organization is not active. Contact your organization's owner.")
     plan = (member.get("plan") if status == "active" and member.get("plan") else None) or payload.get("plan") or "Free"
-    if plan.lower() != "pro":
-        raise ValueError("Live Copilot requires a Raptor Pro plan.")
+    if not plans.has_feature(plan, "desktop_engine"):
+        raise ValueError("Live Copilot is part of Raptor Core and above. See https://shoonyaorigins.com/ventures/raptor/pricing/")
     client_ids = set(payload.get("client_ids") or [])
     of_the_organization = status == "active" and bool(member.get("client_id")) and member["client_id"] == client_id
     if client_id not in client_ids and not of_the_organization:

@@ -29,6 +29,7 @@ class Reply:
 def env(monkeypatch):
     monkeypatch.setenv("SERPAPI_KEY", "serp-key")
     sr._calls.clear()
+    monkeypatch.setattr(sr, "require_feature", lambda user_id, feature, message=None: None)      # the plan check has its own test below
     seen = []
     monkeypatch.setattr(sr.requests, "get", lambda url, params=None, timeout=None: (seen.append((url, params, timeout)), Reply())[1])
     return seen
@@ -39,6 +40,19 @@ def test_a_signed_in_user_gets_the_search_results_and_the_key_goes_only_to_serpa
     assert out["organic_results"][0]["link"] == "https://acme.example"
     url, params, timeout = env[0]
     assert url == sr.SERPAPI_URL and params == {"q": "warehouse robots pune", "api_key": "serp-key"} and timeout
+
+
+def test_a_plan_without_the_desktop_engine_cannot_spend_searches(env, monkeypatch):
+    asked = []
+
+    def refuse(user_id, feature, message=None):
+        asked.append((user_id, feature))
+        raise HTTPException(status_code=403, detail=message)
+    monkeypatch.setattr(sr, "require_feature", refuse)
+    with pytest.raises(HTTPException) as e:
+        sr.search("x", user_id="free-user")
+    assert e.value.status_code == 403 and "Raptor Core" in e.value.detail
+    assert asked == [("free-user", "desktop_engine")] and env == []
 
 
 def test_an_empty_or_huge_query_is_refused(env):

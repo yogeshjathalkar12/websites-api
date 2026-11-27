@@ -45,7 +45,7 @@ def test_another_companys_id_is_refused(login):
 
 def test_a_free_organization_does_not_get_live_copilot(login):
     login["member"] = {"status": "active", "plan": "Free", "client_id": "acme_com"}
-    with pytest.raises(ValueError, match="Pro plan"):
+    with pytest.raises(ValueError, match="Raptor Core"):
         rr._verify_token("t", "acme_com")
 
 

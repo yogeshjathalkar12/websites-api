@@ -31,6 +31,7 @@ from raptor.utility.notifications import (
     SYSTEM_FROM_NAME,
     _notification_email_html,
 )
+from raptor.utility import plans
 from raptor.utility.raptor_auth import get_current_user, get_service_client
 
 log = logging.getLogger("raptor_team")
@@ -120,6 +121,24 @@ def _consume_grant(sb, user_id: str, purpose: str) -> None:
     if not res.data or _parse_ts(res.data[0]["expires_at"]) < _now():
         raise HTTPException(status_code=403, detail="Confirm with the emailed code first.")
     sb.table("step_up_grants").delete().eq("id", res.data[0]["id"]).execute()
+
+
+def _require_free_seat(sb, org_id: str) -> None:
+    """Refuses (409) when the organization's plan has no seat left. Checked BEFORE anything is created or sent; the database holds the
+    same limit itself (2026-11-27_plans.sql), so two invitations at once cannot both take the last seat. An account whose plan cannot
+    be read is left to that database check."""
+    try:
+        rows = sb.table("raptor_users").select("*").eq("user_id", org_id).limit(1).execute().data or []
+        limit = plans.entitlements(rows[0] if rows else None)["limits"]["users"]
+        # before the database change nothing has a seat limit: the new columns are how we know it has been run
+        if limit is None or not rows or "grandfathered" not in rows[0]:
+            return
+        have = sb.table("org_members").select("id", count="exact").eq("org_id", org_id).in_("status", ["active", "invited"]).execute().count or 0
+    except Exception as err:
+        log.warning("seat check skipped for %s: %s", org_id, err)
+        return
+    if have >= limit:
+        raise HTTPException(status_code=409, detail=f"Your plan includes {limit} users. Add users to your plan, or move to a bigger one.")
 
 
 def _audit(org_id: str, actor_id: str, action: str, detail: dict) -> None:
@@ -299,6 +318,8 @@ def invite_member(body: InviteBody, user_id: str = Depends(get_current_user)):
             "removed": "That person was removed from your team. Use Re-add on their row (under Removed members).",
         }.get(state, "That person is already part of your team.")
         raise HTTPException(status_code=409, detail=msg)
+
+    _require_free_seat(sb, org_id)
 
     try:
         link = sb.auth.admin.generate_link({
@@ -529,6 +550,7 @@ def reinstate_member(body: UserBody, user_id: str = Depends(get_current_user)):
     target = _member_row(sb, org_id, body.user_id)
     if not target or target["status"] != "removed":
         raise HTTPException(status_code=404, detail="That person is not a removed member of your team.")
+    _require_free_seat(sb, org_id)
     try:
         sb.auth.admin.update_user_by_id(body.user_id, {"ban_duration": "none"})
     except Exception as err:
