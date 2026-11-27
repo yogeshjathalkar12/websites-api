@@ -18,13 +18,25 @@ What each trigger_type checks:
   deal_won          -> deals in one of its won stages that were closed since
                        the rule was created, fired exactly once per deal
 
-...and one of three actions per match:
+  contact_created   -> contacts added since the rule counts, trigger_days after they were added
+  deal_created      -> the same for deals
+  deal_in_stage     -> deals moved into the stage `trigger_value` since the rule was made, and there for trigger_days
+  task_overdue      -> open tasks that fell due since the rule was made, trigger_days after their due date
+                       (these four act once per record). A rule counts from when it was made, switched on again or had its
+                       "when" changed (`counts_from`). `conditions` may narrow any rule: min_value (deals), status
+                       (contacts), tag (both).
+
+...and one of these actions per match:
   log_note        -> inserts an 'interactions' row (type='note') and bumps
                       the contact's last_interaction_at
   create_reminder -> adds a task, due now, for whoever the contact or deal is
                       assigned to (it shows under Tasks)
   webhook         -> POSTs a small JSON payload to action_webhook_url
                       (e.g. a Zapier/Make hook that actually sends email)
+  assign          -> gives the record to the person in `action_value`, if they are active in the organization
+  set_status      -> sets the contact's status to `action_value`
+  add_tag         -> adds the tag `action_value` to the contact or deal
+  notify          -> a notification to whoever the record is assigned to
 
 Every fire is written to 'automation_runs'. That table does double duty:
 it's the audit trail ("prove this is really running"), and it's the
@@ -48,6 +60,7 @@ explicitly from the row it's acting on.
 import os
 import hmac
 import logging
+import re
 import socket
 import ipaddress
 from urllib.parse import urlparse
@@ -87,8 +100,10 @@ else:
 MAX_TARGETS_PER_RULE = 500      # safety cap so one runaway rule can't process forever
 WEBHOOK_TIMEOUT_SECONDS = 10
 DEFAULT_TRIGGER_DAYS = 3
-VALID_TRIGGER_TYPES = ("contact_no_reply", "deal_stalled", "deal_won")
-VALID_ACTION_TYPES = ("log_note", "create_reminder", "webhook")
+NEW_TRIGGERS = ("contact_created", "deal_created", "deal_in_stage", "task_overdue")
+VALID_TRIGGER_TYPES = ("contact_no_reply", "deal_stalled", "deal_won") + NEW_TRIGGERS
+VALID_ACTION_TYPES = ("log_note", "create_reminder", "webhook", "assign", "set_status", "add_tag", "notify")
+CONTACT_STATUSES = ("new", "cold", "active", "hot")
 
 
 # ── Guards ────────────────────────────────────────────────────────────
@@ -141,14 +156,18 @@ def _is_safe_webhook_url(url: str) -> bool:
 
 
 # ── De-duplication ───────────────────────────────────────────────────
-def _already_ran_recently(automation_id: str, contact_id: Optional[str], deal_id: Optional[str], since_iso: Optional[str]) -> bool:
+def _already_ran_recently(automation_id: str, contact_id: Optional[str], deal_id: Optional[str], since_iso: Optional[str],
+                          task_id: Optional[str] = None) -> bool:
     """True if this rule already fired for this exact target since `since_iso`.
     `since_iso=None` means "ever" -- used for one-shot triggers like deal_won."""
     query = supabase.table("automation_runs").select("id").eq("automation_id", automation_id)
-    if contact_id:
-        query = query.eq("contact_id", contact_id)
-    if deal_id:
-        query = query.eq("deal_id", deal_id)
+    if task_id:
+        query = query.eq("task_id", task_id)
+    else:
+        if contact_id:
+            query = query.eq("contact_id", contact_id)
+        if deal_id:
+            query = query.eq("deal_id", deal_id)
     if since_iso:
         query = query.gte("ran_at", since_iso)
     try:
@@ -160,6 +179,12 @@ def _already_ran_recently(automation_id: str, contact_id: Optional[str], deal_id
 
 
 # ── Finding targets ──────────────────────────────────────────────────
+def _not_deleted(rows) -> list:
+    """Leaves out records in the recycle bin (2026-11-28_e_trash.sql). This job reads with the service key, which sees them; before that
+    database update there is no `deleted_at` and everything stays."""
+    return [r for r in (rows or []) if not r.get("deleted_at")]
+
+
 # The stages an organization has when it never changed them (raptor-app/src/lib/pipelineStages.ts).
 DEFAULT_STAGE_KEYS = {"open": ["lead", "meeting", "negotiation"], "won": ["won"]}
 
@@ -180,14 +205,14 @@ def _find_quiet_contacts(rule: dict, cutoff: str) -> list:
     shouldn't immediately get flagged as having "gone quiet")."""
     resp = (
         supabase.table("contacts")
-        .select("id, owner_id, name, status, last_interaction_at, created_at, assignee_id")
+        .select("*")
         .eq("owner_id", rule["owner_id"])
         .in_("status", ["hot", "active"])
         .or_(f"last_interaction_at.lt.{cutoff},last_interaction_at.is.null")
         .limit(MAX_TARGETS_PER_RULE)
         .execute()
     )
-    contacts = resp.data or []
+    contacts = _not_deleted(resp.data)
     cutoff_dt = datetime.fromisoformat(cutoff)
     out = []
     for c in contacts:
@@ -208,14 +233,14 @@ def _find_stalled_deals(rule: dict, cutoff: str) -> list:
         return []
     resp = (
         supabase.table("deals")
-        .select("id, owner_id, title, stage, value, updated_at, contact_id, company_id, assignee_id")
+        .select("*")
         .eq("owner_id", rule["owner_id"])
         .in_("stage", open_keys)
         .lt("updated_at", cutoff)
         .limit(MAX_TARGETS_PER_RULE)
         .execute()
     )
-    return resp.data or []
+    return _not_deleted(resp.data)
 
 
 def _find_won_deals(rule: dict) -> list:
@@ -226,14 +251,119 @@ def _find_won_deals(rule: dict) -> list:
         return []
     query = (
         supabase.table("deals")
-        .select("id, owner_id, title, stage, value, closed_at, contact_id, company_id, assignee_id")
+        .select("*")
         .eq("owner_id", rule["owner_id"])
         .in_("stage", won_keys)
     )
-    if rule.get("created_at"):
-        query = query.gte("closed_at", rule["created_at"])
+    if _counts_from(rule):
+        query = query.gte("closed_at", _counts_from(rule))
     resp = query.order("closed_at", desc=True).limit(MAX_TARGETS_PER_RULE).execute()
-    return [{**d, "is_won": True} for d in (resp.data or [])]
+    return [{**d, "is_won": True} for d in _not_deleted(resp.data)]
+
+
+def _counts_from(rule: dict) -> Optional[str]:
+    """Since when things count for a rule: set by the database when it is switched on again or its "when" changes
+    (2026-11-28_k_automations.sql), otherwise when it was made."""
+    return rule.get("counts_from") or rule.get("created_at")
+
+
+def _when(text) -> datetime:
+    """A database time as a datetime, whatever number of decimals it was written with."""
+    text = str(text or "").replace("Z", "+00:00")
+    return datetime.fromisoformat(re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1))
+
+
+def _find_deals_in_stage(rule: dict, stage: str, since: str, older_than: str) -> list:
+    """Deals that moved into `stage` after the rule counts (or were added straight into it), and have been there long enough. The move is
+    read from the record history: a deal that was only edited while already sitting in the stage does not count."""
+    moves = (supabase.table("record_history").select("record_id, created_at").eq("org_id", rule["owner_id"]).eq("table_name", "deals")
+             .eq("changes->stage->>to", stage).gte("created_at", since).order("created_at", desc=True)
+             .limit(MAX_TARGETS_PER_RULE).execute().data or [])
+    reached: dict = {}
+    for move in moves:
+        reached.setdefault(move["record_id"], move["created_at"])          # newest first
+
+    def in_stage():
+        return supabase.table("deals").select("*").eq("owner_id", rule["owner_id"]).eq("stage", stage)
+
+    found = {d["id"]: d for d in (in_stage().gte("created_at", since).order("created_at", desc=True)
+                                  .limit(MAX_TARGETS_PER_RULE).execute().data or [])}
+    rest = [i for i in reached if i not in found]
+    for start in range(0, len(rest), 100):                                 # a web address holds only so many ids
+        for d in in_stage().in_("id", rest[start:start + 100]).execute().data or []:
+            found[d["id"]] = d
+    limit = _when(older_than)
+    return [d for d in _not_deleted(list(found.values())) if _when(reached.get(d["id"]) or d.get("created_at")) < limit]
+
+
+def _find_new_since_rule(rule: dict, trigger: str) -> list:
+    """The records of the four newer triggers: things that happened after the rule was made, `trigger_days` old (0 = at once)."""
+    older_than = (datetime.now(timezone.utc) - timedelta(days=max(0, rule.get("trigger_days") or 0))).isoformat()
+    since = _counts_from(rule)
+    if not since:
+        return []                          # without knowing when the rule was made, nothing counts as new
+    if trigger == "deal_in_stage":
+        stage = rule.get("trigger_value")
+        return _find_deals_in_stage(rule, stage, since, older_than) if stage else []
+    table, moment = {"contact_created": ("contacts", "created_at"), "deal_created": ("deals", "created_at"),
+                     "task_overdue": ("tasks", "due_at")}[trigger]
+    query = supabase.table(table).select("*").eq("owner_id", rule["owner_id"]).gte(moment, since).lt(moment, older_than)
+    if trigger == "task_overdue":
+        query = query.is_("done_at", "null")
+    return _not_deleted(query.order(moment, desc=True).limit(MAX_TARGETS_PER_RULE).execute().data)
+
+
+def _meets_conditions(rule: dict, target_type: str, target: dict) -> bool:
+    wanted = rule.get("conditions") or {}
+    if wanted.get("min_value") not in (None, "") and target_type == "deal":
+        try:
+            if float(target.get("value") or 0) < float(wanted["min_value"]):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if wanted.get("status") and target_type == "contact" and target.get("status") != wanted["status"]:
+        return False
+    if wanted.get("tag") and target_type in ("contact", "deal"):
+        if str(wanted["tag"]).lower() not in [str(t).lower() for t in (target.get("tags") or [])]:
+            return False
+    return True
+
+
+def _is_active_member(org_id: str, user_id: str) -> bool:
+    rows = supabase.table("org_members").select("user_id, status").eq("org_id", org_id).eq("user_id", user_id).execute().data or []
+    return any(r.get("status") == "active" for r in rows)
+
+
+def _change_record(rule: dict, target_type: str, target: dict, label: str) -> Optional[str]:
+    """assign, set_status and add_tag: one update of the record. None when it does not apply. When the record is already that way, a
+    once-per-record rule still notes it, so that undoing it by hand later is not overruled."""
+    once = rule["trigger_type"] in NEW_TRIGGERS
+    action, value = rule["action_type"], (rule.get("action_value") or "").strip()
+    if not value:
+        return None
+    contact_id = target["id"] if target_type == "contact" else target.get("contact_id")
+    if action == "set_status":
+        if value not in CONTACT_STATUSES or not contact_id:
+            return None
+        supabase.table("contacts").update({"status": value}).eq("id", contact_id).eq("owner_id", target["owner_id"]).execute()
+        return f"Set the status for {label} to {value}"
+    table = {"contact": "contacts", "deal": "deals", "task": "tasks"}[target_type]
+    if action == "assign":
+        if not _is_active_member(target["owner_id"], value):
+            return None
+        if target.get("assignee_id") == value:
+            return f"{label} was already assigned" if once else None
+        supabase.table(table).update({"assignee_id": value}).eq("id", target["id"]).eq("owner_id", target["owner_id"]).execute()
+        return f"Assigned {label}"
+    tags = list(target.get("tags") or [])
+    if target_type == "task" or "tags" not in target:
+        return None
+    if value.lower() in [str(t).lower() for t in tags]:
+        return f'{label} already had the tag "{value[:40]}"' if once else None
+    if len(tags) >= 20:
+        return None
+    supabase.table(table).update({"tags": tags + [value[:40]]}).eq("id", target["id"]).eq("owner_id", target["owner_id"]).execute()
+    return f'Added the tag "{value[:40]}" to {label}'
 
 
 # ── Executing actions ────────────────────────────────────────────────
@@ -254,7 +384,8 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
     row (e.g. a stale foreign key) shouldn't abort the rest of the batch."""
     owner_id = target["owner_id"]
     contact_id = target["id"] if target_type == "contact" else target.get("contact_id")
-    deal_id = target["id"] if target_type == "deal" else None
+    deal_id = target["id"] if target_type == "deal" else target.get("deal_id")
+    task_id = target["id"] if target_type == "task" else None
     label = target.get("name") or target.get("title") or "this record"
     message = _render_message(rule.get("action_message"), target_type, target)
     action_taken = None
@@ -275,6 +406,8 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
         action_taken = f'Logged a note on {label}: "{message}"'
 
     elif rule["action_type"] == "create_reminder":
+        if target_type == "task":
+            return None  # a task about an overdue task would itself fall overdue, and so on without end
         try:
             supabase.table("tasks").insert({
                 "owner_id": owner_id, "assignee_id": target.get("assignee_id") or owner_id,
@@ -295,12 +428,33 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
             r = requests.post(url, json={
                 "automation": rule["name"], "trigger_type": rule["trigger_type"],
                 "target_type": target_type, "subject": label,
-                "contact_id": contact_id, "deal_id": deal_id, "fired_at": _utcnow_iso(),
+                "contact_id": contact_id, "deal_id": deal_id, "task_id": task_id, "fired_at": _utcnow_iso(),
             }, timeout=WEBHOOK_TIMEOUT_SECONDS)
             action_taken = f"Called webhook for {label} -> {r.status_code}"
         except requests.RequestException:
             logger.exception("webhook call failed for automation %s -> %s", rule["id"], url)
             return None
+
+    elif rule["action_type"] in ("assign", "set_status", "add_tag"):
+        try:
+            action_taken = _change_record(rule, target_type, target, label)
+        except Exception:
+            logger.exception("%s failed for automation %s / target %s", rule["action_type"], rule["id"], target.get("id"))
+            return None
+        if not action_taken:
+            return None
+
+    elif rule["action_type"] == "notify":
+        link = {"contact": f"/crm/contacts?open={contact_id}", "deal": f"/crm/pipeline?open={deal_id}", "task": f"/crm/tasks?open={task_id}"}[target_type]
+        try:
+            supabase.table("notifications").insert({
+                "owner_id": target.get("assignee_id") or owner_id, "type": "info", "display_mode": "inbox",
+                "title": (rule.get("name") or "Automation")[:200], "body": f"{label}: {message}"[:300], "action_label": "Open", "action_url": link,
+            }).execute()
+        except Exception:
+            logger.exception("notify failed for automation %s / target %s", rule["id"], target.get("id"))
+            return None
+        action_taken = f"Notified about {label}"
 
     else:
         return None
@@ -309,6 +463,7 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
         supabase.table("automation_runs").insert({
             "owner_id": owner_id, "automation_id": rule["id"],
             "contact_id": contact_id, "deal_id": deal_id, "action_taken": action_taken,
+            **({"task_id": task_id} if task_id else {}),
         }).execute()
     except Exception:
         logger.exception("Failed to log automation_run for automation %s", rule["id"])
@@ -317,12 +472,14 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
 
 # ── Per-rule evaluation ──────────────────────────────────────────────
 def _process_rule(rule: dict, dry_run: bool = False) -> list:
+    if rule["trigger_type"] in NEW_TRIGGERS:
+        return _process_new_trigger(rule, dry_run)
     trigger_days = rule.get("trigger_days") or DEFAULT_TRIGGER_DAYS
     cutoff = _cutoff_iso(trigger_days)
     fired = []
 
     if rule["trigger_type"] == "contact_no_reply":
-        for contact in _find_quiet_contacts(rule, cutoff):
+        for contact in [c for c in _find_quiet_contacts(rule, cutoff) if _meets_conditions(rule, "contact", c)]:
             if _already_ran_recently(rule["id"], contact["id"], None, cutoff):
                 continue
             if dry_run:
@@ -333,7 +490,7 @@ def _process_rule(rule: dict, dry_run: bool = False) -> list:
                     fired.append({"contact_id": contact["id"], "action": result})
 
     elif rule["trigger_type"] == "deal_stalled":
-        for deal in _find_stalled_deals(rule, cutoff):
+        for deal in [d for d in _find_stalled_deals(rule, cutoff) if _meets_conditions(rule, "deal", d)]:
             if _already_ran_recently(rule["id"], None, deal["id"], cutoff):
                 continue
             if dry_run:
@@ -344,7 +501,7 @@ def _process_rule(rule: dict, dry_run: bool = False) -> list:
                     fired.append({"deal_id": deal["id"], "action": result})
 
     elif rule["trigger_type"] == "deal_won":
-        for deal in _find_won_deals(rule):
+        for deal in [d for d in _find_won_deals(rule) if _meets_conditions(rule, "deal", d)]:
             if _already_ran_recently(rule["id"], None, deal["id"], None):
                 continue
             if dry_run:
@@ -354,6 +511,26 @@ def _process_rule(rule: dict, dry_run: bool = False) -> list:
                 if result:
                     fired.append({"deal_id": deal["id"], "action": result})
 
+    return fired
+
+
+def _process_new_trigger(rule: dict, dry_run: bool) -> list:
+    trigger = rule["trigger_type"]
+    target_type = {"contact_created": "contact", "task_overdue": "task"}.get(trigger, "deal")
+    fired = []
+    for target in _find_new_since_rule(rule, trigger):
+        if not _meets_conditions(rule, target_type, target):
+            continue
+        ids = {"contact_id": target["id"] if target_type == "contact" else None, "deal_id": target["id"] if target_type == "deal" else None,
+               "task_id": target["id"] if target_type == "task" else None}
+        if _already_ran_recently(rule["id"], ids["contact_id"], ids["deal_id"], None, ids["task_id"]):
+            continue
+        if dry_run:
+            fired.append({f"{target_type}_id": target["id"], "name": target.get("name") or target.get("title")})
+            continue
+        result = _execute_action(rule, target_type, target)
+        if result:
+            fired.append({f"{target_type}_id": target["id"], "action": result})
     return fired
 
 
@@ -402,7 +579,22 @@ def run_automations(
             logger.exception("Automation rule %s failed", rule.get("id"))
             summary["errors"].append({"automation_id": rule.get("id"), "name": rule.get("name"), "error": str(exc)})
 
+    if not dry_run:
+        summary["task_reminders"] = _database_job("task_reminders_run")
+        summary["emptied_from_bin"] = _database_job("crm_trash_purge_old")
+
     return summary
+
+
+def _database_job(name: str) -> int:
+    """An hourly job the database does itself, for everyone: due task reminders (2026-11-28_c_task_reminders.sql) and clearing old items
+    from the recycle bin (2026-11-28_e_trash.sql). 0 when that database part is not installed or the call fails: these must never stop
+    the automation run."""
+    try:
+        return int(supabase.rpc(name, {}).execute().data or 0)
+    except Exception as exc:
+        logger.info("%s did not run: %s", name, exc)
+        return 0
 
 
 @router.post("/{automation_id}/run-now")
