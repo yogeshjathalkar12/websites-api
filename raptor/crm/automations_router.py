@@ -26,13 +26,16 @@ What each trigger_type checks:
                        "when" changed (`counts_from`). `conditions` may narrow any rule: min_value (deals), status
                        (contacts), tag (both).
 
+  contact_score     -> a contact's lead score reaches `trigger_value` (once per contact; the first run only notes those already
+                       there: 2026-11-29_c_score_trigger.sql)
+
 ...and one of these actions per match:
   log_note        -> inserts an 'interactions' row (type='note') and bumps
                       the contact's last_interaction_at
   create_reminder -> adds a task, due now, for whoever the contact or deal is
                       assigned to (it shows under Tasks)
-  webhook         -> POSTs a small JSON payload to action_webhook_url
-                      (e.g. a Zapier/Make hook that actually sends email)
+  webhook         -> POSTs a JSON payload to action_webhook_url (e.g. a Zapier/Make hook): which rule, which record, the
+                      record's own fields and, for a deal or task with a contact, that contact
   assign          -> gives the record to the person in `action_value`, if they are active in the organization
   set_status      -> sets the contact's status to `action_value`
   add_tag         -> adds the tag `action_value` to the contact or deal
@@ -71,6 +74,9 @@ import requests
 from fastapi import APIRouter, HTTPException, Header
 from supabase import create_client, Client
 
+from raptor.crm import booking_mail_router, task_digest
+from raptor.crm.scoring import score_contact
+
 logger = logging.getLogger("automations_router")
 router = APIRouter()
 
@@ -101,7 +107,8 @@ MAX_TARGETS_PER_RULE = 500      # safety cap so one runaway rule can't process f
 WEBHOOK_TIMEOUT_SECONDS = 10
 DEFAULT_TRIGGER_DAYS = 3
 NEW_TRIGGERS = ("contact_created", "deal_created", "deal_in_stage", "task_overdue")
-VALID_TRIGGER_TYPES = ("contact_no_reply", "deal_stalled", "deal_won") + NEW_TRIGGERS
+VALID_TRIGGER_TYPES = ("contact_no_reply", "deal_stalled", "deal_won", "contact_score") + NEW_TRIGGERS
+MAX_SCORED = 50_000                      # contacts looked at for one score rule
 VALID_ACTION_TYPES = ("log_note", "create_reminder", "webhook", "assign", "set_status", "add_tag", "notify")
 CONTACT_STATUSES = ("new", "cold", "active", "hot")
 
@@ -337,7 +344,7 @@ def _is_active_member(org_id: str, user_id: str) -> bool:
 def _change_record(rule: dict, target_type: str, target: dict, label: str) -> Optional[str]:
     """assign, set_status and add_tag: one update of the record. None when it does not apply. When the record is already that way, a
     once-per-record rule still notes it, so that undoing it by hand later is not overruled."""
-    once = rule["trigger_type"] in NEW_TRIGGERS
+    once = rule["trigger_type"] in NEW_TRIGGERS or rule["trigger_type"] == "contact_score"
     action, value = rule["action_type"], (rule.get("action_value") or "").strip()
     if not value:
         return None
@@ -364,6 +371,28 @@ def _change_record(rule: dict, target_type: str, target: dict, label: str) -> Op
         return None
     supabase.table(table).update({"tags": tags + [value[:40]]}).eq("id", target["id"]).eq("owner_id", target["owner_id"]).execute()
     return f'Added the tag "{value[:40]}" to {label}'
+
+
+# What a webhook is told about a record: the fields a person sees in the CRM, nothing internal.
+WEBHOOK_FIELDS = {
+    "contact": ("id", "name", "email", "phone", "status", "job_title", "company_id", "assignee_id", "tags", "custom_fields", "created_at"),
+    "deal": ("id", "title", "value", "currency", "amount", "stage", "expected_close", "contact_id", "company_id", "assignee_id", "tags", "custom_fields", "created_at", "closed_at"),
+    "task": ("id", "title", "notes", "due_at", "done_at", "contact_id", "deal_id", "assignee_id"),
+}
+
+
+def _webhook_view(kind: str, row: dict) -> dict:
+    return {k: row[k] for k in WEBHOOK_FIELDS[kind] if k in row}
+
+
+def _webhook_contact(owner_id: str, contact_id: str) -> Optional[dict]:
+    try:
+        rows = supabase.table("contacts").select("*").eq("owner_id", owner_id).eq("id", contact_id).limit(1).execute().data or []
+    except Exception:
+        logger.info("the contact of a webhook could not be read")
+        return None
+    rows = _not_deleted(rows)
+    return _webhook_view("contact", rows[0]) if rows else None
 
 
 # ── Executing actions ────────────────────────────────────────────────
@@ -425,11 +454,15 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
             logger.warning("Skipped webhook for automation %s: URL failed safety check (%r)", rule["id"], url)
             return None
         try:
-            r = requests.post(url, json={
+            payload = {
                 "automation": rule["name"], "trigger_type": rule["trigger_type"],
                 "target_type": target_type, "subject": label,
                 "contact_id": contact_id, "deal_id": deal_id, "task_id": task_id, "fired_at": _utcnow_iso(),
-            }, timeout=WEBHOOK_TIMEOUT_SECONDS)
+                "record": _webhook_view(target_type, target),
+            }
+            if target_type != "contact" and contact_id:
+                payload["contact"] = _webhook_contact(owner_id, contact_id)
+            r = requests.post(url, json=payload, timeout=WEBHOOK_TIMEOUT_SECONDS)
             action_taken = f"Called webhook for {label} -> {r.status_code}"
         except requests.RequestException:
             logger.exception("webhook call failed for automation %s -> %s", rule["id"], url)
@@ -471,7 +504,54 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
 
 
 # ── Per-rule evaluation ──────────────────────────────────────────────
+def _every(build, most: int) -> list:
+    """Every row of a query, a thousand at a time (the database answers no more than that at once)."""
+    rows: list = []
+    while len(rows) < most:
+        page = build().order("id").range(len(rows), len(rows) + 999).execute().data or []
+        rows.extend(page)
+        if len(page) < 1000:
+            break
+    return rows[:most]
+
+
+def _process_score(rule: dict, dry_run: bool) -> list:
+    try:
+        wanted = float(str(rule.get("trigger_value")).strip())
+    except ValueError:
+        return []
+    owner = rule["owner_id"]
+    rules = supabase.table("lead_score_rules").select("field, op, value, points").eq("owner_id", owner).execute().data or []
+    if not rules:
+        return []
+    contacts = _not_deleted(_every(lambda: supabase.table("contacts").select("*, companies(name)").eq("owner_id", owner), MAX_SCORED))
+    there = [c for c in contacts if score_contact(c, rules) >= wanted]
+    done = {r.get("contact_id") for r in _every(lambda: supabase.table("automation_runs").select("id, contact_id").eq("automation_id", rule["id"]), 200_000)}
+
+    if not rule.get("baseline_at"):
+        # the first run: those already at the score are noted, not acted on
+        if not dry_run:
+            rows = [{"owner_id": owner, "automation_id": rule["id"], "contact_id": c["id"], "action_taken": "Already at the score when the rule started"}
+                    for c in there if c["id"] not in done]
+            for start in range(0, len(rows), 500):
+                supabase.table("automation_runs").insert(rows[start:start + 500]).execute()
+            supabase.table("automations").update({"baseline_at": _utcnow_iso()}).eq("id", rule["id"]).execute()
+        return []
+
+    fired = []
+    for contact in [c for c in there if c["id"] not in done and _meets_conditions(rule, "contact", c)][:MAX_TARGETS_PER_RULE]:
+        if dry_run:
+            fired.append({"contact_id": contact["id"], "name": contact.get("name")})
+            continue
+        result = _execute_action(rule, "contact", contact)
+        if result:
+            fired.append({"contact_id": contact["id"], "action": result})
+    return fired
+
+
 def _process_rule(rule: dict, dry_run: bool = False) -> list:
+    if rule["trigger_type"] == "contact_score":
+        return _process_score(rule, dry_run)
     if rule["trigger_type"] in NEW_TRIGGERS:
         return _process_new_trigger(rule, dry_run)
     trigger_days = rule.get("trigger_days") or DEFAULT_TRIGGER_DAYS
@@ -582,6 +662,8 @@ def run_automations(
     if not dry_run:
         summary["task_reminders"] = _database_job("task_reminders_run")
         summary["emptied_from_bin"] = _database_job("crm_trash_purge_old")
+        summary["booking_emails"] = booking_mail_router.flush_due()          # reminders, and anything the booking page missed
+        summary["task_summaries"] = task_digest.run()                        # the daily email, to those who switched it on
 
     return summary
 

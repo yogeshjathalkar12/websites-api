@@ -28,6 +28,7 @@ from raptor.playground.router import router as playground_router
 from raptor.crm.automations_router import router as automations_router
 from raptor.crm.calendar_router import router as calendar_router
 from raptor.crm.public_api_router import router as crm_public_api_router
+from raptor.crm.booking_mail_router import router as booking_mail_router
 from raptor.billing_router import router as billing_router
 from raptor.team_router import router as team_router
 from raptor.connections.router import router as connections_router
@@ -164,6 +165,8 @@ app.include_router(automations_router, prefix="/api/automations", tags=["Raptor 
 app.include_router(calendar_router, prefix="/api/raptor/calendar", tags=["Raptor - CRM Calendar"])
 # The CRM API for other programs, with the keys an owner or admin makes in the CRM.
 app.include_router(crm_public_api_router, prefix="/api/raptor/v1", tags=["Raptor - CRM API"])
+# Booking emails from Raptor's own address (needs RESEND_API_KEY or RAPTOR_SYSTEM_RESEND_API_KEY).
+app.include_router(booking_mail_router, prefix="/api/raptor/booking-mail", tags=["Raptor - CRM Booking Emails"])
 
 # billing_router.py -- Razorpay Standard Checkout (create-order / verify-payment).
 # Mounted at /api/billing, matching every other tool's /api/<name> pattern.

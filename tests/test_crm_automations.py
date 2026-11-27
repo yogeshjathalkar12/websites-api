@@ -12,7 +12,7 @@ from raptor.crm import automations_router as ar
 
 NOW = datetime.now(timezone.utc)
 COLUMNS = {                              # the live tables (db snapshot of the Raptor repository)
-    "automations": "id owner_id name trigger_type trigger_days action_type action_message action_webhook_url enabled last_run_at created_at created_by trigger_value action_value conditions counts_from",
+    "automations": "id owner_id name trigger_type trigger_days action_type action_message action_webhook_url enabled last_run_at created_at created_by trigger_value action_value conditions counts_from baseline_at",
     "automation_runs": "id owner_id automation_id contact_id deal_id task_id action_taken ran_at created_by",
     "contacts": "id owner_id name status last_interaction_at created_at assignee_id deleted_at tags",
     "deals": "id owner_id title stage value created_at updated_at closed_at contact_id company_id assignee_id deleted_at tags",
@@ -20,6 +20,7 @@ COLUMNS = {                              # the live tables (db snapshot of the R
     "tasks": "id owner_id created_by assignee_id title notes due_at done_at contact_id deal_id",
     "interactions": "id owner_id contact_id type content created_at direction created_by",
     "org_members": "org_id user_id status",
+    "lead_score_rules": "id owner_id field op value points",
     "record_history": "id org_id table_name record_id actor_id action label changes created_at",
     "notifications": "owner_id type display_mode title body action_label action_url",
 }
@@ -40,9 +41,13 @@ class Query:
         return name
 
     def select(self, columns="*"):
-        if columns != "*":
+        if columns not in ("*", "*, companies(name)"):
             for c in columns.split(","):
                 self._col(c.strip())
+        return self
+
+    def range(self, first, last):
+        self.skip, self.top = first, last - first + 1
         return self
 
     def eq(self, c, v):
@@ -84,8 +89,9 @@ class Query:
         return self
 
     def insert(self, row):
-        for c in row:
-            self._col(c)
+        for one in (row if isinstance(row, list) else [row]):
+            for c in one:
+                self._col(c)
         self.op, self.payload = "insert", row
         return self
 
@@ -98,7 +104,8 @@ class Query:
     def execute(self):
         rows = self.db.setdefault(self.table, [])
         if self.op == "insert":
-            rows.append({"id": f"{self.table}-{len(rows)}", "ran_at": NOW.isoformat(), **self.payload})
+            for one in (self.payload if isinstance(self.payload, list) else [self.payload]):
+                rows.append({"id": f"{self.table}-{len(rows)}", "ran_at": NOW.isoformat(), **one})
             return types.SimpleNamespace(data=[rows[-1]])
         found = [r for r in rows if all(f(r) for f in self.filters)]
         if self.op == "update":
@@ -106,7 +113,8 @@ class Query:
                 r.update(self.payload)
         if self.sort:
             found = sorted(found, key=lambda r: r.get(self.sort[0]) or "", reverse=self.sort[1])
-        return types.SimpleNamespace(data=[dict(r) for r in found[:self.top]])
+        skip = getattr(self, "skip", 0)
+        return types.SimpleNamespace(data=[dict(r) for r in found[skip:None if self.top is None else skip + self.top]])
 
 
 REMINDERS = []                           # calls of the database function, and what it answers
@@ -124,6 +132,8 @@ def db(monkeypatch):
         return types.SimpleNamespace(execute=lambda: types.SimpleNamespace(data=2))
     monkeypatch.setattr(ar, "supabase", types.SimpleNamespace(table=lambda name: Query(data, name), rpc=rpc))
     monkeypatch.setattr(ar, "AUTOMATION_CRON_SECRET", "s3cret")
+    monkeypatch.setattr(ar.booking_mail_router, "flush_due", lambda: 0)
+    monkeypatch.setattr(ar.task_digest, "run", lambda: 0)
     return data
 
 
@@ -346,3 +356,57 @@ def test_an_overdue_task_never_makes_another_task(db):
 
 def test_times_with_few_decimals_are_read():
     assert ar._when("2026-11-27T10:00:00.12345+00:00") < ar._when("2026-11-27T10:00:00.2Z")
+
+
+def score_setup(db, contacts, **extra):
+    newer(db, "contact_score", "add_tag", "hot-lead", trigger_value="20", **extra)
+    db["lead_score_rules"] = [{"id": "s1", "owner_id": "org", "field": "job_title", "op": "contains", "value": "head", "points": 15},
+                              {"id": "s2", "owner_id": "org", "field": "status", "op": "is", "value": "hot", "points": 10},
+                              {"id": "s3", "owner_id": "else", "field": "status", "op": "filled", "value": "", "points": 100}]
+    db["contacts"] = [{"id": c[0], "owner_id": "org", "name": c[0], "job_title": c[1], "status": c[2], "tags": []} for c in contacts]
+
+
+def test_a_score_rule_first_notes_who_is_there_then_acts_once_on_newcomers(db):
+    COLUMNS["contacts"] += "" if "job_title" in COLUMNS["contacts"] else " job_title companies"
+    score_setup(db, [("already", "Head of IT", "hot"), ("later", "Head of Ops", "cold")])
+    assert run(dry=True)["actions_taken"] == 0 and not db.get("automation_runs")
+    assert run()["actions_taken"] == 0
+    assert [r["contact_id"] for r in db["automation_runs"]] == ["already"] and db["automations"][0]["baseline_at"]
+    db["contacts"][1]["status"] = "hot"
+    assert run()["actions_taken"] == 1 and db["contacts"][1]["tags"] == ["hot-lead"] and db["contacts"][0]["tags"] == []
+    db["contacts"][1]["tags"] = []
+    assert run()["actions_taken"] == 0 and db["contacts"][1]["tags"] == []
+
+
+def test_without_rules_or_a_number_a_score_rule_does_nothing(db):
+    score_setup(db, [("a", "Head", "hot")])
+    db["lead_score_rules"] = []
+    run()
+    assert not db["automations"][0].get("baseline_at")
+    db["automations"][0]["trigger_value"] = "soon"
+    assert run()["errors"] == []
+
+
+def test_scores_are_read_like_the_screen_reads_them():
+    from raptor.crm.scoring import score_contact
+    contact = {"status": "Hot", "tags": ["VIP"], "companies": {"name": "Acme Pvt"}, "custom_fields": {"f1": "12"}, "email": "",
+               "last_interaction_at": (NOW - timedelta(days=3, hours=1)).isoformat()}
+    rules = [{"field": f, "op": o, "value": v, "points": p} for f, o, v, p in (
+        ("status", "is", " hot ", 1), ("tags", "is", "vip", 2), ("company", "contains", "acme", 4), ("cf:f1", "over", "10", 8),
+        ("email", "empty", "", 16), ("days_since_contact", "under", "4", 32), ("email", "contains", "x", 64), ("status", "contains", "", 128),
+        ("cf:f1", "under", "abc", 256), ("phone", "filled", "", 512))]
+    assert score_contact(contact, rules, NOW) == 63
+    assert score_contact({}, [{"field": "days_since_contact", "op": "empty", "value": "", "points": 5}], NOW) == 5
+
+
+def test_a_webhook_carries_the_record_and_its_contact(db, monkeypatch):
+    sent = []
+    monkeypatch.setattr(ar, "_is_safe_webhook_url", lambda url: True)
+    monkeypatch.setattr(ar.requests, "post", lambda url, json, timeout: sent.append(json) or types.SimpleNamespace(status_code=200))
+    newer(db, "deal_created", "webhook", action_webhook_url="https://hooks.example/x")
+    db["contacts"] = [{"id": "c1", "owner_id": "org", "name": "Asha", "status": "hot", "deleted_at": None}]
+    deal(db, "d1", "lead", created_at=ago(1), value=50, tags=["web"])
+    assert run()["actions_taken"] == 1
+    body = sent[0]
+    assert body["record"]["title"] == "d1" and body["record"]["value"] == 50 and "owner_id" not in body["record"]
+    assert body["contact"]["name"] == "Asha" and "owner_id" not in body["contact"] and body["deal_id"] == "d1"
