@@ -75,6 +75,7 @@ from fastapi import APIRouter, HTTPException, Header
 from supabase import create_client, Client
 
 from raptor.crm import booking_mail_router, task_digest
+from raptor import competitor_watch
 from raptor.crm.scoring import score_contact
 
 logger = logging.getLogger("automations_router")
@@ -664,8 +665,19 @@ def run_automations(
         summary["emptied_from_bin"] = _database_job("crm_trash_purge_old")
         summary["booking_emails"] = booking_mail_router.flush_due()          # reminders, and anything the booking page missed
         summary["task_summaries"] = task_digest.run()                        # the daily email, to those who switched it on
+        summary["competitor_watch"] = _contained(competitor_watch.watch)     # competitors' public pages, for those who switched it on
+        summary["competitor_digest"] = _contained(competitor_watch.digest)   # the weekly competitor email, likewise
 
     return summary
+
+
+def _contained(job):
+    """A job that must never stop the automation run."""
+    try:
+        return job()
+    except Exception:
+        logger.exception("%s did not run", getattr(job, "__name__", "a job"))
+        return 0
 
 
 def _database_job(name: str) -> int:
