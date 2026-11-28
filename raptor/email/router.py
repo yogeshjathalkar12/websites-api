@@ -63,7 +63,7 @@ from . import analytics
 from . import reputation
 from . import sending
 from .spintax import render_email
-from .warmup import todays_allowed_volume, sent_today_count, within_business_hours
+from .warmup import todays_allowed_volume, sent_today_count, within_business_hours, send_limit
 from .security import verify_unsubscribe_token
 
 # 1x1 transparent GIF served by /track/open — smallest valid GIF89a.
@@ -167,6 +167,9 @@ SENDING_DEFAULTS = {
 }
 
 CREATABLE_PROVIDERS = ('smtp', 'desktop')
+
+# The database's refusal of another mailbox ("MAILBOX_APPROVAL: <words for the customer>"), inside the error text.
+_REFUSED_RE = re.compile(r"MAILBOX_APPROVAL: ([A-Za-z0-9 ,.]+)")
 
 SMTP_OFF_MESSAGE = ("Sending from your own mailbox isn't switched on for this server yet. "
                     "Ask us when mailbox sending will be available.")
@@ -343,7 +346,14 @@ def create_account(payload: dict = Body(...), user_id: str = Depends(get_current
     }
     if limits:
         row.update(limits)
-    resp = supabase.table('email_accounts').insert(row).execute()
+    try:
+        resp = supabase.table('email_accounts').insert(row).execute()
+    except Exception as err:
+        # the database refuses a second mailbox without approval; its words are written for the customer
+        refused = _REFUSED_RE.search(str(err))
+        if refused:
+            raise HTTPException(status_code=403, detail=refused.group(1).strip())
+        raise
     if not resp.data:
         raise HTTPException(status_code=500, detail="Could not save this account.")
     account = resp.data[0]
@@ -465,6 +475,9 @@ def _send_one_batch(campaign_id: str) -> dict:
             return {'skipped': 'already_done'}
         if not within_business_hours(account):
             return {'skipped': 'outside_business_hours'}
+        limit = send_limit(account)
+        if limit.get('blocked') and not limit.get('unknown'):
+            return {'skipped': 'mailbox_needs_approval'}
 
         backoff_until = _provider_backoff_until.get(account['id'])
         if backoff_until and datetime.now(timezone.utc) < backoff_until:

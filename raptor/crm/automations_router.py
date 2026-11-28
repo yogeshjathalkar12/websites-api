@@ -78,6 +78,8 @@ from raptor.crm import booking_mail_router, task_digest
 from raptor import competitor_watch
 from raptor import chat_alerts
 from raptor import signal_watch
+from raptor.crm import weekly_email
+from raptor.cloud_sync import router as cloud_sync
 from raptor.crm.scoring import score_contact
 
 logger = logging.getLogger("automations_router")
@@ -667,10 +669,12 @@ def run_automations(
         summary["emptied_from_bin"] = _database_job("crm_trash_purge_old")
         summary["booking_emails"] = booking_mail_router.flush_due()          # reminders, and anything the booking page missed
         summary["task_summaries"] = task_digest.run()                        # the daily email, to those who switched it on
+        summary["weekly_reports"] = _contained(weekly_email.run)              # Monday's results, likewise
         summary["competitor_watch"] = _contained(competitor_watch.watch)     # competitors' public pages, for those who switched it on
         summary["competitor_digest"] = _contained(competitor_watch.digest)   # the weekly competitor email, likewise
         summary["chat_alerts"] = _contained(chat_alerts.send_updates)          # new updates to Slack or Teams, likewise
         summary["company_signals"] = _contained(signal_watch.watch)           # watched companies' public pages, likewise
+        summary["cloud_sync"] = _contained(cloud_sync.tick)                  # connected mail and calendars (nothing while closed)
 
     return summary
 

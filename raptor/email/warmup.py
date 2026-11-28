@@ -17,6 +17,41 @@ WARMUP_DAILY_STEP = 5
 
 
 def todays_allowed_volume(account: dict) -> int:
+    """How many emails this account may have sent by the end of today: its warm-up ramp, narrowed by the rule on
+    several mailboxes (0 for an extra mailbox without approval; with an approval, one daily number for all of them).
+    Every sending path compares sent_today_count() with this, so the rule holds for all of them."""
+    limit = send_limit(account)
+    if limit.get('blocked'):
+        return 0
+    ramped = _ramped_volume(account)
+    cap = limit.get('shared_cap')
+    if cap is None:
+        return ramped
+    others = sum(sent_today_count(other) for other in _other_accounts(account))
+    return max(0, min(ramped, cap - others))
+
+
+def send_limit(account: dict) -> dict:
+    """The database's answer (db: email_account_send_limit). Before that function is installed there is no rule.
+    If it cannot be asked, nothing is sent this time round: the mail waits and the next run asks again."""
+    if not account.get('id') or not account.get('owner_id'):
+        return {}
+    try:
+        return supabase.rpc('email_account_send_limit', {'p_account': account['id']}).execute().data or {}
+    except Exception as err:
+        text = str(err)
+        if 'PGRST202' in text or '42883' in text or 'Could not find the function' in text:
+            return {}
+        print(f"Could not check the mailbox rule for account {account['id']}: {type(err).__name__}")
+        return {'blocked': True, 'unknown': True}
+
+
+def _other_accounts(account: dict) -> list:
+    rows = supabase.table('email_accounts').select('id, timezone').eq('owner_id', account['owner_id']).execute().data or []
+    return [row for row in rows if row['id'] != account['id']]
+
+
+def _ramped_volume(account: dict) -> int:
     started = account['warmup_started_at']
     if isinstance(started, str):
         started = datetime.fromisoformat(started.replace('Z', '+00:00'))

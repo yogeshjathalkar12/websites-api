@@ -27,6 +27,7 @@ os.environ.setdefault('EMAIL_TRACKING_SIGNING_SECRET', 't' * 40)
 os.environ.setdefault('APP_BASE_URL', 'https://example.test')
 
 from raptor.email import providers, key_vault  # noqa: E402
+from raptor.utility import raptor_auth  # noqa: E402
 from raptor.email import router as email_router  # noqa: E402
 
 PUBLIC_IP = '93.184.216.34'
@@ -330,6 +331,7 @@ def db(monkeypatch):
     mailbox is a Pro feature). Tests about other plans build their own."""
     fake = FakeDB({'raptor_users': [{'plan': 'Pro'}]})
     monkeypatch.setattr(email_router, 'supabase', fake)
+    monkeypatch.setattr(raptor_auth, 'supabase', fake)
     return fake
 
 
@@ -465,6 +467,7 @@ def loop(monkeypatch):
     fake = FakeDB({'email_campaigns': [CAMPAIGN], 'email_campaign_variants': [], 'email_suppressions': [],
                    'email_campaign_recipients': _recipients(3)})
     monkeypatch.setattr(email_router, 'supabase', fake)
+    monkeypatch.setattr(raptor_auth, 'supabase', fake)
     monkeypatch.setattr(email_router, 'within_business_hours', lambda a: True)
     monkeypatch.setattr(email_router, 'todays_allowed_volume', lambda a: 100)
     monkeypatch.setattr(email_router, 'sent_today_count', lambda a: 0)
@@ -594,6 +597,7 @@ def test_an_unreachable_provider_pauses_the_campaign_and_keeps_recipients_pendin
 def _with_plan(monkeypatch, rows):
     fake = FakeDB({'raptor_users': rows} if rows is not None else {})
     monkeypatch.setattr(email_router, 'supabase', fake)
+    monkeypatch.setattr(raptor_auth, 'supabase', fake)
     return fake
 
 
@@ -603,7 +607,7 @@ def test_connecting_a_mailbox_is_refused_unless_the_plan_is_pro(monkeypatch, smt
     _resolve_to(monkeypatch, PUBLIC_IP)
     with pytest.raises(HTTPException) as err:
         _create(SMTP_BASE)
-    assert err.value.status_code == 403 and 'Pro plan' in err.value.detail
+    assert err.value.status_code == 403 and 'paid plans' in err.value.detail
     assert fake.inserted('email_accounts') == []
 
 
@@ -638,7 +642,9 @@ def test_if_the_plan_cannot_be_verified_the_answer_is_no(monkeypatch, smtp_on):
     class Broken:
         def table(self, name):
             raise RuntimeError('database unreachable')
-    monkeypatch.setattr(email_router, 'supabase', Broken())
+    broken = Broken()
+    monkeypatch.setattr(email_router, 'supabase', broken)
+    monkeypatch.setattr(raptor_auth, 'supabase', broken)
     with pytest.raises(HTTPException) as err:
         _create(SMTP_BASE)
     assert err.value.status_code == 502 and 'verify your plan' in err.value.detail
@@ -654,6 +660,7 @@ def test_the_plan_is_looked_up_for_the_signed_in_user_only(monkeypatch, smtp_on)
     fake = FakeDB({'raptor_users': [{'plan': 'Pro'}]})
     fake.table = lambda name: Spy(fake, name)
     monkeypatch.setattr(email_router, 'supabase', fake)
+    monkeypatch.setattr(raptor_auth, 'supabase', fake)
     _resolve_to(monkeypatch, PUBLIC_IP)
     _create({**SMTP_BASE, 'owner_id': 'someone-else', 'user_id': 'someone-else'})   # a forged id in the body is ignored
     assert ('raptor_users', 'user_id', 'user-1') in seen

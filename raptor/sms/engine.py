@@ -206,6 +206,43 @@ def configure_webhook(creds: dict, number: str, url: str) -> bool:
         return False
 
 
+# ───────────────────────────── India's domestic route ─────────────────────────────
+# An organization that registered its own sender name and message templates (DLT) and had Twilio approve the name may switch this on
+# (table sms_india, off by default). Texts to +91 then go from that name, and only if they match a registered template. Twilio's
+# message request has no field for the DLT numbers, so nothing extra is sent.
+
+DLT_VARIABLE = re.compile(r"\{#[A-Za-z]*#\}")
+DLT_VARIABLE_MAX = 30              # the usual DLT limit for what one {#var#} may hold
+
+
+def dlt_pattern(template: str) -> "re.Pattern":
+    parts = [re.escape(part) for part in DLT_VARIABLE.split(template.replace("\r\n", "\n").strip())]
+    return re.compile(("(?:.{1,%d}?)" % DLT_VARIABLE_MAX).join(parts), re.DOTALL)
+
+
+def matching_template(body: str, templates: list) -> Optional[dict]:
+    text = (body or "").replace("\r\n", "\n").strip()
+    for item in templates or []:
+        wanted = str((item or {}).get("text") or "")
+        if wanted.strip() and dlt_pattern(wanted).fullmatch(text):
+            return item
+    return None
+
+
+def india_settings(db, org_id: str) -> Optional[dict]:
+    """The organization's switched-on India settings, or None. Before the database has the table there are none; when it cannot be
+    read the text waits, so that it never leaves by the other route by accident."""
+    try:
+        rows = db.table("sms_india").select("*").eq("owner_id", org_id).limit(1).execute().data or []
+    except Exception as err:
+        text = str(err)
+        if "PGRST205" in text or "42P01" in text or "Could not find the table" in text:
+            return None
+        raise Wait("The India sender settings could not be read; the text will be tried again.")
+    row = rows[0] if rows else None
+    return row if row and row.get("enabled") and row.get("sender_id") else None
+
+
 # ───────────────────────────── sending ─────────────────────────────
 
 def _creds(secret: Optional[str]) -> dict:
@@ -249,6 +286,12 @@ def send_text(db, *, org_id: str, connection: dict, secret: Optional[str], phone
     if sent_today(db, org_id, connection["id"], settings, now) >= daily_cap(settings):
         raise Wait("Today's text message limit is reached; it will go out tomorrow.")
     from_number = (connection.get("config") or {}).get("from_number", "")
+    india = india_settings(db, org_id) if phone.startswith("+91") else None
+    if india:
+        if not matching_template(body, india.get("templates")):
+            raise SendError("This text does not match any of your registered India (DLT) templates, so carriers would drop it. "
+                            "Use the template's exact wording, or add the template in the SMS settings.", code="dlt_template")
+        from_number = india["sender_id"]
     row = db.table("sms_messages").insert({
         "owner_id": org_id, "connection_id": connection["id"], "phone": phone, "direction": "out", "body": body, "status": "queued",
         "source": source, "contact_id": contact_id or find_contact(db, org_id, phone), "deal_id": deal_id, "enrollment_id": enrollment_id,

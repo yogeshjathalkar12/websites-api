@@ -28,9 +28,11 @@ from raptor.playground.router import router as playground_router
 from raptor.crm.automations_router import router as automations_router
 from raptor.chat_alerts import router as chat_alerts_router
 from raptor.crm.quote_mail_router import router as quote_mail_router
+from raptor.plan_checkout import router as plan_checkout_router
 from raptor.crm.calendar_router import router as calendar_router
 from raptor.crm.public_api_router import router as crm_public_api_router
 from raptor.crm.booking_mail_router import router as booking_mail_router
+from raptor.cloud_sync.router import router as cloud_sync_router
 from raptor.billing_router import router as billing_router
 from raptor.team_router import router as team_router
 from raptor.connections.router import router as connections_router
@@ -127,6 +129,7 @@ app.include_router(raptor_search_router, prefix="/api/raptor/search", tags=["Rap
 app.include_router(audit_router, prefix="/api/raptor/audit", tags=["Raptor - Company Audit"])
 app.include_router(chat_alerts_router, prefix="/api/raptor/chat", tags=["Raptor - Slack and Teams"])
 app.include_router(quote_mail_router, prefix="/api/raptor/quote-mail", tags=["Raptor - Quote email"])
+app.include_router(plan_checkout_router, prefix="/api/raptor/plan-checkout", tags=["Raptor - Buy a plan"])
 app.include_router(chronos_router, prefix="/api/raptor/chronos", tags=["Raptor - Chronos"])
 app.include_router(diagnostic_router, prefix="/api/raptor/diagnostic", tags=["Raptor - Deliverability Diagnostics"])
 app.include_router(kmeans_router, prefix="/api/raptor/kmeans", tags=["Raptor - K-Means"])
@@ -171,6 +174,9 @@ app.include_router(calendar_router, prefix="/api/raptor/calendar", tags=["Raptor
 app.include_router(crm_public_api_router, prefix="/api/raptor/v1", tags=["Raptor - CRM API"])
 # Booking emails from Raptor's own address (needs RESEND_API_KEY or RAPTOR_SYSTEM_RESEND_API_KEY).
 app.include_router(booking_mail_router, prefix="/api/raptor/booking-mail", tags=["Raptor - CRM Booking Emails"])
+
+# Google / Microsoft mail and calendar sync. Closed unless CLOUD_SYNC_OPEN=1 and the provider keys are set.
+app.include_router(cloud_sync_router, prefix="/api/raptor/cloud-sync", tags=["Raptor - Mail and Calendar Sync"])
 
 # billing_router.py -- Razorpay Standard Checkout (create-order / verify-payment).
 # Mounted at /api/billing, matching every other tool's /api/<name> pattern.
