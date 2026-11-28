@@ -26,6 +26,8 @@ from raptor.whatsapp.router import router as whatsapp_router
 from raptor.sms.router import router as sms_router
 from raptor.playground.router import router as playground_router
 from raptor.crm.automations_router import router as automations_router
+from raptor.chat_alerts import router as chat_alerts_router
+from raptor.crm.quote_mail_router import router as quote_mail_router
 from raptor.crm.calendar_router import router as calendar_router
 from raptor.crm.public_api_router import router as crm_public_api_router
 from raptor.crm.booking_mail_router import router as booking_mail_router
@@ -123,6 +125,8 @@ app.include_router(raptor_relay_router, prefix="/api/raptor", tags=["Raptor - Mo
 app.include_router(raptor_search_router, prefix="/api/raptor/search", tags=["Raptor - Search"])
 # Company Audit: a report on a company's website, domain, email set-up and visibility (raptor/audit/); every finding is measured and shows how to verify it.
 app.include_router(audit_router, prefix="/api/raptor/audit", tags=["Raptor - Company Audit"])
+app.include_router(chat_alerts_router, prefix="/api/raptor/chat", tags=["Raptor - Slack and Teams"])
+app.include_router(quote_mail_router, prefix="/api/raptor/quote-mail", tags=["Raptor - Quote email"])
 app.include_router(chronos_router, prefix="/api/raptor/chronos", tags=["Raptor - Chronos"])
 app.include_router(diagnostic_router, prefix="/api/raptor/diagnostic", tags=["Raptor - Deliverability Diagnostics"])
 app.include_router(kmeans_router, prefix="/api/raptor/kmeans", tags=["Raptor - K-Means"])
