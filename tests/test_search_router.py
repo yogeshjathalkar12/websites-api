@@ -127,3 +127,19 @@ def test_a_bad_country_code_or_a_huge_location_is_not_trusted(env):
     assert "gl" not in params and len(params["location"]) == sr.MAX_LOCATION
     sr.search("clinics", user_id="u1")
     assert env[1][1] == {"q": "clinics", "api_key": "serp-key"}                    # no area: exactly as before
+
+
+def test_a_later_page_of_results_can_be_asked_for_and_nonsense_is_ignored(env):
+    sr.search("architects pune", start=10, user_id="u1")
+    assert env[0][1] == {"q": "architects pune", "api_key": "serp-key", "start": 10}
+    for bad in (0, -10, 500, None):
+        sr.search("architects pune", start=bad, user_id="u1")
+        assert "start" not in env[-1][1]
+
+
+def test_maps_listings_can_be_searched_and_only_that_other_engine(env):
+    sr.search("architects in Pune", engine="maps", location="Pune, India", gl="in", start=10, user_id="u1")
+    assert env[0][1] == {"q": "architects in Pune", "api_key": "serp-key", "engine": "google_maps", "type": "search"}
+    with pytest.raises(HTTPException) as e:
+        sr.search("x", engine="google_shopping", user_id="u1")
+    assert e.value.status_code == 400 and len(env) == 1

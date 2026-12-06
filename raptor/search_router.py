@@ -29,6 +29,7 @@ PER_MINUTE = 40
 PER_DAY = 600
 MAX_QUERY = 500
 MAX_LOCATION = 120
+MAX_START = 90                 # result pages: start = 0, 10, ... 90
 
 _calls: dict = {}          # user id -> list of call times (monotonic seconds), newest last
 _calls_lock = threading.Lock()
@@ -50,14 +51,20 @@ def _check_limits(user_id: str, now: float) -> None:
 
 
 @router.get("")
-def search(query: str, location: Optional[str] = None, gl: Optional[str] = None, user_id: str = Depends(get_current_user)):
-    """`location` ("Pune, Maharashtra, India") and `gl` (a two-letter country code) ask Google for that place; both are optional."""
+def search(query: str, location: Optional[str] = None, gl: Optional[str] = None, start: Optional[int] = None, engine: Optional[str] = None,
+           user_id: str = Depends(get_current_user)):
+    """`location` ("Pune, Maharashtra, India") and `gl` (a two-letter country code) ask Google for that place; both are optional.
+    `start` asks for a later page of results (10 = the second). `engine=maps` searches Google Maps listings instead of web pages; the place
+    then belongs in the query itself. Each page and each Maps search counts as one search."""
     query = (query or "").strip()
     if not query or len(query) > MAX_QUERY:
         raise HTTPException(status_code=400, detail="Invalid query")
     location = " ".join((location or "").split())[:MAX_LOCATION] or None
     gl = (gl or "").strip().lower()
     gl = gl if len(gl) == 2 and gl.isalpha() else None
+    if engine not in (None, "", "maps"):
+        raise HTTPException(status_code=400, detail="Unknown search engine")
+    start = start if isinstance(start, int) and 0 < start <= MAX_START else None
 
     key = os.getenv("SERPAPI_KEY")
     if not key:
@@ -69,10 +76,15 @@ def search(query: str, location: Optional[str] = None, gl: Optional[str] = None,
 
     try:
         params = {"q": query, "api_key": key}
-        if location:
-            params["location"] = location
-        if gl:
-            params["gl"] = gl
+        if engine == "maps":
+            params.update({"engine": "google_maps", "type": "search"})
+        else:
+            if location:
+                params["location"] = location
+            if gl:
+                params["gl"] = gl
+            if start:
+                params["start"] = start
         response = requests.get(SERPAPI_URL, params=params, timeout=20)
         response.raise_for_status()
     except requests.RequestException as e:
