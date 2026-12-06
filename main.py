@@ -37,6 +37,7 @@ from raptor.billing_router import router as billing_router
 from raptor.team_router import router as team_router
 from raptor.connections.router import router as connections_router
 from raptor.connections.hooks import router as connection_hooks_router
+from raptor.tick import router as tick_router
 
 # Initialize the main API hub
 app = FastAPI(title="Websites Central API")
@@ -168,6 +169,8 @@ app.include_router(connection_hooks_router, prefix="/api/raptor/hooks", tags=["R
 #   POST /api/raptor/email/tick
 #   POST /api/raptor/whatsapp/tick
 app.include_router(automations_router, prefix="/api/automations", tags=["Raptor - CRM Automations"])
+# ONE scheduler entry for all of the above and the CRM's WhatsApp / text queues (raptor/tick.py; the repository's raptor-tick workflow calls it).
+app.include_router(tick_router, prefix="/api/raptor", tags=["Raptor - Scheduled run"])
 # A person's meetings and tasks for Google Calendar / Outlook; the secret is in the address (calendar services send no sign-in).
 app.include_router(calendar_router, prefix="/api/raptor/calendar", tags=["Raptor - CRM Calendar"])
 # The CRM API for other programs, with the keys an owner or admin makes in the CRM.

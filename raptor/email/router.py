@@ -540,7 +540,9 @@ def _send_one_batch(campaign_id: str) -> dict:
             body += tracking.open_pixel_tag(f"campaign:{recipient['id']}", os.environ['APP_BASE_URL'])
 
             try:
-                message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+                # Files picked for the campaign (campaign['attachments'], uploaded by the web app): an email never goes out without them.
+                extra = {'attachments': campaign['attachments']} if campaign.get('attachments') else {}
+                message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body, **extra)
                 supabase.table('email_campaign_recipients').update({
                     'status': 'sent', 'provider_message_id': message_id, 'sent_at': datetime.now(timezone.utc).isoformat(),
                 }).eq('id', recipient['id']).execute()

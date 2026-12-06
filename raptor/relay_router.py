@@ -38,6 +38,7 @@ import jwt as pyjwt
 from jwt import PyJWKClient
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 
+from raptor import automate_relay
 from raptor.utility import plans
 
 log = logging.getLogger("raptor-relay")
@@ -58,6 +59,8 @@ _jwks_client = PyJWKClient(
 )
 
 router = APIRouter()
+# Call automation (raptor/automate_relay.py): a phone provider's web requests are carried to the person's desktop over its relay connection and the answer back.
+router.include_router(automate_relay.router)
 
 
 def _membership(token: str) -> dict:
@@ -108,6 +111,9 @@ _pairs: dict = {}
 
 def _slot(client_id: str) -> dict:
     return _pairs.setdefault(client_id, {"desktop": None, "mobile": None})
+
+
+automate_relay.get_desktop = lambda client_id: (_pairs.get(client_id) or {}).get("desktop")
 
 
 @router.get("/relay/health")
@@ -166,6 +172,10 @@ async def relay(
             if message["type"] != "websocket.receive":
                 continue
 
+            # An answer from the desktop to a phone provider's request (raptor/automate_relay.py) goes back to the provider, never to the phone.
+            if role == "desktop" and message.get("text") is not None and automate_relay.on_desktop_message(message["text"], client_id):
+                continue
+
             peer = slot[other_role]
             if peer is None:
                 await websocket.send_json({
@@ -190,6 +200,8 @@ async def relay(
     finally:
         if slot[role] is websocket:
             slot[role] = None
+            if role == "desktop":
+                automate_relay.forget_client(client_id)
         peer = slot[other_role]
         if peer is not None:
             try:

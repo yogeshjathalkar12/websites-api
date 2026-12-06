@@ -49,6 +49,29 @@ class ProviderUnavailable(ProviderRateLimited):
     again later, rather than marking every recipient failed."""
 
 
+class AttachmentsNotSupported(Exception):
+    """Files were asked for, but this way of sending cannot carry them. Raised instead of sending the email WITHOUT its files."""
+
+
+MAX_ATTACHMENTS = 5
+
+
+def clean_attachments(user_id: str, attachments) -> list:
+    """The file list of an email as the relay queue stores it: [{path, name, size, mime}], at most MAX_ATTACHMENTS, every path inside the SENDER'S OWN
+    folder of the private bucket (the web app uploads to `<user id>/...`). Anything else is refused: a list must never point at somebody else's files."""
+    if not attachments:
+        return []
+    if not isinstance(attachments, list) or len(attachments) > MAX_ATTACHMENTS:
+        raise AttachmentsNotSupported(f"At most {MAX_ATTACHMENTS} files can go with one email.")
+    out = []
+    for a in attachments:
+        path = str(a.get('path') or '') if isinstance(a, dict) else ''
+        if not path.startswith(f"{user_id}/") or '..' in path or path.endswith('/') or len(path) > 300:
+            raise AttachmentsNotSupported("One of the files is not stored in your own folder, so the email was not sent.")
+        out.append({'path': path, 'name': str(a.get('name') or 'file')[:120], 'size': int(a.get('size') or 0), 'mime': str(a.get('mime') or '')[:100]})
+    return out
+
+
 def smtp_enabled() -> bool:
     """Sending through a customer's own mailbox is OFF unless the server
     opts in with EMAIL_SMTP_ENABLED=true. Many hosts (Render's free tier
@@ -60,8 +83,8 @@ def smtp_enabled() -> bool:
 
 class EmailProvider(ABC):
     @abstractmethod
-    def send(self, from_email: str, from_name: str, to: str, subject: str, html: str) -> str:
-        """Returns the provider's message ID."""
+    def send(self, from_email: str, from_name: str, to: str, subject: str, html: str, attachments=None) -> str:
+        """Returns the provider's message ID. `attachments` is only for senders that can carry files (the desktop relay); the others refuse them."""
         ...
 
 
@@ -189,7 +212,9 @@ class SmtpProvider(EmailProvider):
         except smtplib.SMTPException:
             pass
 
-    def send(self, from_email: str, from_name: str, to: str, subject: str, html: str) -> str:
+    def send(self, from_email: str, from_name: str, to: str, subject: str, html: str, attachments=None) -> str:
+        if attachments:
+            raise AttachmentsNotSupported("Files can only go with email that is sent through your desktop app. This account sends from the server.")
         msg = EmailMessage()
         msg['Subject'] = subject
         msg['From'] = formataddr((from_name, from_email))
@@ -250,7 +275,7 @@ class DesktopRelayProvider(EmailProvider):
             raise ProviderUnavailable("The database is not reachable right now, so the email could not be queued.")
         return supabase
 
-    def send(self, from_email: str, from_name: str, to: str, subject: str, html: str) -> str:
+    def send(self, from_email: str, from_name: str, to: str, subject: str, html: str, attachments=None) -> str:
         row = {
             'user_id': self.user_id,
             'account_id': self.account_id,
@@ -258,6 +283,9 @@ class DesktopRelayProvider(EmailProvider):
             'subject': subject,
             'body_html': html,
         }
+        files = clean_attachments(self.user_id, attachments)
+        if files:
+            row['attachments'] = files          # the desktop downloads them from the private bucket and its engine checks them again
         try:
             resp = self._client().table('email_relay_queue').insert(row).execute()
         except ProviderRateLimited:
