@@ -11,7 +11,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from . import compare, domain, funnel, history, search, site as site_checks, speed
+from . import compare, domain, funnel, history, market, search, site as site_checks, speed
 from .common import PRIORITY_RULE, SECTIONS, now_iso, ordered_problems, score, unknown
 
 log = logging.getLogger("raptor_audit")
@@ -134,10 +134,23 @@ def _default_runner(job: dict):
         job["sections"]["visibility"] = {"done": True, "checks": results["visibility"]}
         results["history"] = f_history.result(timeout=JOB_DEADLINE)
         job["sections"]["history"] = {"done": True, "checks": results["history"]}
-        if inputs.get("competitors"):
+        try:
+            _note(job, "Reading the market")
+            reviews = next((c for c in results.get("visibility", []) if c["id"] == "google_reviews"), None)
+            extras["market"] = market.build(inputs, rankings, reviews)
+            if not extras["market"].get("available"):              # say why (for example: the search key is missing), in the searches' own words
+                why = next((c["detail"] for c in results.get("visibility", []) if c["status"] == "unknown" and c["detail"]), None)
+                if why:
+                    extras["market"]["reason"] = why
+        except Exception:
+            log.exception("audit market part failed")
+            extras["market"] = {"available": False, "reason": "The market snapshot could not be completed.", "generated_at": now_iso()}
+        entered = list(inputs.get("competitors", []))
+        auto = market.suggest_competitors(extras.get("market"), inputs, 3 - len(entered))      # fewer than 3 entered: add the most visible businesses
+        if entered or auto:
             _note(job, "Comparing with competitors")
             mine = {c["id"]: c for sec in ("website", "domain_email", "funnel") for c in results[sec]}
-            extras["competitors"] = compare.build(inputs, mine, rankings)
+            extras["competitors"] = compare.build(dict(inputs, competitors=entered + auto), mine, rankings)
         extras["rankings"] = [{k: v for k, v in r.items() if k != "positions"} for r in rankings]
     return results, extras
 
@@ -176,6 +189,7 @@ def build_report(inputs: dict, results: dict, extras: dict = None) -> dict:
         "score": score(every), "sections": sections,
         "top_findings": [{"id": c["id"], "title": c["title"], "status": c["status"], "value": c["value"], "detail": c["detail"]} for c in problems[:3]],
         "fixes": [{"id": c["id"], "title": c["title"], "status": c["status"], "fix": c["fix"], "raptor": c.get("raptor", "")} for c in fixes],
-        "priority_rule": PRIORITY_RULE, "competitors": (extras or {}).get("competitors"), "rankings": (extras or {}).get("rankings", []),
+        "priority_rule": PRIORITY_RULE, "competitors": (extras or {}).get("competitors"), "market": (extras or {}).get("market"),
+        "rankings": (extras or {}).get("rankings", []),
         "counts": {s: sum(1 for c in every if c["status"] == s) for s in ("pass", "warn", "issue", "info", "unknown")},
     }

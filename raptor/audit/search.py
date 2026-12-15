@@ -52,7 +52,7 @@ def _serp(params: dict) -> dict:
     """One SerpAPI search. Raises SearchUnavailable with a plain-words reason."""
     key = os.getenv("SERPAPI_KEY")
     if not key:
-        raise SearchUnavailable("Search is not set up on the server yet.")
+        raise SearchUnavailable("Google search is not set up yet: its search key (SERPAPI_KEY) is missing, so rankings, ratings, news and the market view cannot be read.")
     if not _take_quota():
         raise SearchUnavailable("Today's audit search allowance has been used up. It resets tomorrow.")
     try:

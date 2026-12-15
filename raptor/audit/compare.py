@@ -1,6 +1,6 @@
 """raptor/audit/compare.py: "Competitor comparison": the same measures on the company and up to 3 competitors, in one table.
 
-The competitors are the ones the person entered (nothing is guessed). Each is read with the same checks as the company (the light versions: no
+The competitors are the ones the person entered; when fewer than 3 were entered, the most visible businesses on the same searches are added and marked 'found by Raptor' (market.py). Each is read with the same checks as the company (the light versions: no
 crawl), on the same day. A competitor whose site refuses us gets "couldn't check" in those cells, never a zero. Search positions come from the
 searches already run for the company's own rankings, so they cost nothing extra.
 """
@@ -46,11 +46,11 @@ def build(inputs: dict, company_checks: dict, rankings: list, profile_fn=None) -
         try:
             got = profile_fn(c)
             gone = got.get("site_reachable")
-            return {"name": c["host"], "host": c["host"], "is_company": False, "note": (gone["detail"] if gone else None),
+            return {"name": c["host"], "host": c["host"], "is_company": False, "auto": bool(c.get("auto")), "note": (gone["detail"] if gone else None),
                     "cells": {cid: _cell(got.get(cid)) for cid, _ in COLUMNS}}
         except Exception:
             log.exception("competitor %s failed", c["host"])
-            return {"name": c["host"], "host": c["host"], "is_company": False, "note": "This site could not be read.", "cells": {cid: {"status": "unknown", "value": None} for cid, _ in COLUMNS}}
+            return {"name": c["host"], "host": c["host"], "is_company": False, "auto": bool(c.get("auto")), "note": "This site could not be read.", "cells": {cid: {"status": "unknown", "value": None} for cid, _ in COLUMNS}}
 
     if comps:
         with ThreadPoolExecutor(max_workers=3) as pool:
