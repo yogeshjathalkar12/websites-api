@@ -14,6 +14,7 @@ comparison, marked "found by Raptor".
 """
 from __future__ import annotations
 
+import re
 from statistics import median
 from urllib.parse import urlparse
 
@@ -50,6 +51,28 @@ def _host(link: str) -> str:
         return ""
 
 
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _stem(reg: str) -> str:
+    """'atmantan.com' -> 'atmantan': what a business's own name usually contains."""
+    return _squash(reg.split(".")[0])
+
+
+def _name_from_title(title: str, reg: str):
+    """A page title's first part that contains the site's own name ('Atmantan: Luxury Wellness Retreat' -> 'Atmantan'); None for slogans and broken text,
+    so the address is shown instead of a headline that is not the company's name."""
+    if not title or "\ufffd" in title:
+        return None
+    stem = _stem(reg)
+    for part in re.split(r"\s+[|\-\u2013\u2014\u00b7]\s+|:\s+", title):
+        part = part.strip()
+        if stem and 2 < len(part) <= 40 and stem in _squash(part):
+            return part
+    return None
+
+
 def _points(position) -> int:
     return max(0, DEPTH + 1 - position) if position else 0
 
@@ -67,6 +90,13 @@ def build(inputs: dict, rankings: list, company_reviews: dict | None = None) -> 
 
     players: dict = {}
 
+    def attach_place(p: dict, place: dict) -> None:
+        p["in_map"] += 1
+        if place.get("title") and (not p["name"] or _stem(p["registrable"]) in _squash(place["title"])):
+            p["name"] = place["title"].split(" | ")[0].strip()[:60]       # a Google business name beats a page title (without its tagline)
+        if place.get("rating") is not None and (p["reviews"] is None or (place.get("reviews") or 0) >= p["reviews"]):
+            p["rating"], p["reviews"] = place.get("rating"), place.get("reviews") or 0
+
     def player(host: str):
         r = registrable(host)
         p = players.setdefault(r, {"registrable": r, "host": host, "name": None, "found_in": 0, "best": None, "points": 0, "in_map": 0, "rating": None,
@@ -83,25 +113,27 @@ def build(inputs: dict, rankings: list, company_reviews: dict | None = None) -> 
             if t.get("domain") and registrable(t["domain"]) in players and players[registrable(t["domain"])]["host"] in (registrable(t["domain"]), t["domain"]):
                 players[registrable(t["domain"])]["host"] = t["domain"]
         for place in row.get("map_pack") or []:
-            host = place.get("domain")
-            if not host:
-                continue
-            p = player(host)
-            p["in_map"] += 1
-            p["name"] = p["name"] or place.get("title")
-            if place.get("rating") is not None and (p["reviews"] is None or (place.get("reviews") or 0) >= p["reviews"]):
-                p["rating"], p["reviews"] = place.get("rating"), place.get("reviews") or 0
+            if place.get("domain"):
+                attach_place(player(place["domain"]), place)
         for adv in row.get("advertisers") or []:
             player(adv)["ads"] += 1
 
-    # a name to show: the map-pack business name, else the best page title that does not look like a sentence, else the address
+    # map-pack businesses that list no website: matched to a business already seen when its name contains that business's own name
+    for row in use:
+        for place in row.get("map_pack") or []:
+            if place.get("domain"):
+                continue
+            squashed = _squash(place.get("title"))
+            owner = next((q for q in players.values() if q["kind"] == "business" and _stem(q["registrable"]) and _stem(q["registrable"]) in squashed), None)
+            if owner:
+                attach_place(owner, place)
+
+    # a name to show: the Google business name, else the part of a page title that holds the site's own name, else the address
     for row in use:
         for t in row.get("top") or []:
             d = t.get("domain")
             if d and registrable(d) in players and not players[registrable(d)]["name"]:
-                title = (t.get("title") or "").split(" | ")[0].split(" - ")[0].strip()
-                if 2 < len(title) <= 40:
-                    players[registrable(d)]["name"] = title
+                players[registrable(d)]["name"] = _name_from_title(t.get("title"), registrable(d))
 
     def shape(p: dict) -> dict:
         return {"name": p["name"] or p["registrable"], "host": p["host"], "registrable": p["registrable"], "is_company": p["registrable"] == reg,

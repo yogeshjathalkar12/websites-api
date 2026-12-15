@@ -130,3 +130,32 @@ def test_without_a_search_key_the_report_says_why_the_market_view_is_missing(mon
     assert extras["market"]["available"] is False and extras["market"]["reason"] == why
     assert "competitors" not in extras                                              # nothing entered and nothing found: no comparison
     assert engine.build_report(inputs(), results, extras)["market"]["reason"] == why
+
+
+def test_names_are_the_businesss_own_name_not_a_slogan_or_broken_text():
+    pages = {"q": {"organic_results": [
+        {"position": 1, "link": "https://atmantan.com/", "title": "Atmantan: Luxury Wellness Retreat"},
+        {"position": 2, "link": "https://atmabodhwellness.com/", "title": "Personalised Wellness Program in Pune"},
+        {"position": 3, "link": "https://dehamnaturecure.com/", "title": "Deham \ufffd Naturecure"},
+        {"position": 4, "link": "https://fazlaninaturesnest.com/", "title": "Fazlani Nature's Nest | Resort"}], "ads": [], "local_results": {"places": []}}}
+    m = market.build(inputs(), rows_for(pages))
+    names = {p["registrable"]: p["name"] for p in m["players"]}
+    assert names == {"atmantan.com": "Atmantan", "atmabodhwellness.com": "atmabodhwellness.com", "dehamnaturecure.com": "dehamnaturecure.com",
+                     "fazlaninaturesnest.com": "Fazlani Nature's Nest", "swastik.com": "Swastik"}
+
+
+def test_a_map_listing_with_no_website_is_matched_by_its_name_and_gives_its_rating():
+    pages = {"q": {"organic_results": [{"position": 1, "link": "https://atmantan.com/", "title": "x"}, {"position": 2, "link": "https://rival.com/", "title": "y"}],
+                   "ads": [], "local_results": {"places": [{"title": "Atmantan Wellness Centre", "rating": 4.7, "reviews": 4633}, {"title": "Some Other Place", "rating": 3.9, "reviews": 12}]}}}
+    m = market.build(inputs(), rows_for(pages))
+    by = {p["registrable"]: p for p in m["players"]}
+    assert by["atmantan.com"]["rating"] == 4.7 and by["atmantan.com"]["reviews"] == 4633 and by["atmantan.com"]["name"] == "Atmantan Wellness Centre"
+    assert by["rival.com"]["rating"] is None                                         # not matched: nothing invented
+    assert m["benchmark"]["businesses"] == 2                                          # the benchmark still counts every rated listing
+
+
+def test_a_long_google_business_name_loses_its_tagline():
+    pages = {"q": {"organic_results": [{"position": 1, "link": "https://atmabodhwellness.com/", "title": "x"}], "ads": [],
+                   "local_results": {"places": [{"title": "Atmabodh Wellness Center | Accredited by NABH | Patanjali Wellness", "rating": 4.7, "reviews": 1597}]}}}
+    m = market.build(inputs(), rows_for(pages))
+    assert next(p for p in m["players"] if p["registrable"] == "atmabodhwellness.com")["name"] == "Atmabodh Wellness Center"
