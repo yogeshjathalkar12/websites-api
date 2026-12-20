@@ -25,20 +25,20 @@ def login(monkeypatch):
 
 
 def test_a_teammate_uses_the_organizations_plan_and_company_id(login):
-    login["member"] = {"status": "active", "plan": "Pro", "client_id": "acme_com"}
+    login["member"] = {"status": "active", "plan": "Brain", "client_id": "acme_com"}
     assert rr._verify_token("t", "acme_com")["plan"] == "Free"        # allowed although the login's own claims say Free and name no company
 
 
 def test_a_removed_or_unconfirmed_person_is_refused(login):
     for status in ("removed", "invited"):
-        login["member"] = {"status": status, "plan": "Pro", "client_id": "acme_com"}
-        login["claims"] = {"plan": "Pro", "client_ids": ["acme_com"]}       # even a login that still carries the old claims
+        login["member"] = {"status": status, "plan": "Brain", "client_id": "acme_com"}
+        login["claims"] = {"plan": "Brain", "client_ids": ["acme_com"]}       # even a login that still carries the old claims
         with pytest.raises(ValueError, match="not active"):
             rr._verify_token("t", "acme_com")
 
 
 def test_another_companys_id_is_refused(login):
-    login["member"] = {"status": "active", "plan": "Pro", "client_id": "acme_com"}
+    login["member"] = {"status": "active", "plan": "Brain", "client_id": "acme_com"}
     with pytest.raises(ValueError, match="access to this client"):
         rr._verify_token("t", "rival_com")
 
@@ -51,7 +51,7 @@ def test_a_free_organization_does_not_get_live_copilot(login):
 
 def test_when_the_web_app_cannot_be_reached_the_logins_own_claims_decide_as_before(login):
     login["member"] = {}
-    login["claims"] = {"plan": "Pro", "client_ids": ["default"]}
+    login["claims"] = {"plan": "Brain", "client_ids": ["default"]}
     assert rr._verify_token("t", "default")
     with pytest.raises(ValueError, match="access to this client"):
         rr._verify_token("t", "acme_com")

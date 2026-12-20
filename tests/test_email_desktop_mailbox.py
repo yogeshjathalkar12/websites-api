@@ -37,7 +37,7 @@ def smtp_off(monkeypatch):
 
 @pytest.fixture
 def db(monkeypatch):
-    fake = FakeDB({'raptor_users': [{'plan': 'Pro'}]})
+    fake = FakeDB({'raptor_users': [{'plan': 'Brain'}]})
     monkeypatch.setattr(email_router, 'supabase', fake)
     monkeypatch.setattr(raptor_auth, 'supabase', fake)
     return fake

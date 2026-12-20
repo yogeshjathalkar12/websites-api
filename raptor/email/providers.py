@@ -17,6 +17,7 @@ the campaign loop leaves the recipient pending for that case instead of
 marking them failed for good. Any other exception means a real failure.
 """
 import ipaddress
+import json
 import os
 import re
 import smtplib
@@ -72,13 +73,58 @@ def clean_attachments(user_id: str, attachments) -> list:
     return out
 
 
+def gateway_configured() -> bool:
+    """True when MAIL_GATEWAY_URL and MAIL_GATEWAY_SECRET are set: the SMTP conversation is then held by the Cloudflare Worker in
+    cloudflare/mail-gateway (a free Worker may open mail connections where this host may not) and this server only makes HTTPS calls."""
+    return bool(os.environ.get('MAIL_GATEWAY_URL', '').strip() and os.environ.get('MAIL_GATEWAY_SECRET', '').strip())
+
+
 def smtp_enabled() -> bool:
     """Sending through a customer's own mailbox is OFF unless the server
-    opts in with EMAIL_SMTP_ENABLED=true. Many hosts (Render's free tier
-    among them) block the outgoing mail ports, and a blocked port ties up
-    a worker until the connection times out. Turn this on only where
+    opts in with EMAIL_SMTP_ENABLED=true, or a mail gateway is configured
+    (then the blocked mail ports do not matter). Many hosts (Render's free
+    tier among them) block the outgoing mail ports, and a blocked port ties
+    up a worker until the connection times out. Turn the flag on only where
     outgoing SMTP works."""
-    return os.environ.get('EMAIL_SMTP_ENABLED', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    return gateway_configured() or os.environ.get('EMAIL_SMTP_ENABLED', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _gateway_call(path: str, payload: dict) -> dict:
+    """One call to the mail gateway Worker. Returns its answer ({ok, code, detail, stage}). Raises ProviderUnavailable when the gateway itself
+    cannot be reached or does not answer properly (never marks a recipient failed for that)."""
+    import requests
+    base = os.environ.get('MAIL_GATEWAY_URL', '').strip().rstrip('/')
+    try:
+        res = requests.post(base + path, data=json.dumps(payload), timeout=SMTP_TIMEOUT_SECONDS + 25,
+                            headers={'Content-Type': 'application/json', 'X-Gateway-Secret': os.environ.get('MAIL_GATEWAY_SECRET', '').strip()})
+    except requests.RequestException as err:
+        raise ProviderUnavailable(f"The mail gateway could not be reached ({err.__class__.__name__}).") from err
+    if res.status_code == 401:
+        raise ProviderUnavailable("The mail gateway refused this server (its secret does not match). Check MAIL_GATEWAY_SECRET.")
+    try:
+        answer = res.json()
+    except ValueError:
+        raise ProviderUnavailable("The mail gateway gave an answer this server could not read.")
+    if not isinstance(answer, dict) or 'ok' not in answer:
+        raise ProviderUnavailable("The mail gateway gave an answer this server could not read.")
+    return answer
+
+
+def _gateway_failure(answer: dict, host: str, port: int) -> Exception:
+    """The same exceptions the direct SMTP path raises, built from the gateway's {stage, code, detail}."""
+    stage, code, detail = answer.get('stage'), int(answer.get('code') or 0), str(answer.get('detail') or '')
+    if stage == 'auth':
+        return RuntimeError("The mail server rejected the username or password. "
+                            "Gmail and Microsoft accounts usually need an app password, not your normal password.")
+    if stage == 'tls':
+        return RuntimeError(f"Secure connection to {host}:{port} failed ({detail}). Check the connection type matches the port.")
+    if stage == 'connect':
+        return ProviderUnavailable(f"{_connect_hint(host, port)} ({detail})")
+    if _looks_rate_limited(code, detail):
+        return ProviderRateLimited(f"{code} {detail}")
+    if 400 <= code < 500:
+        return ProviderUnavailable(f"The mail server asked to try again later: {code} {detail}")      # a temporary refusal is never the recipient's fault
+    return RuntimeError(f"Mail server refused the message: {code} {detail}")
 
 
 class EmailProvider(ABC):
@@ -204,8 +250,20 @@ class SmtpProvider(EmailProvider):
         except (OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected) as err:
             raise ProviderUnavailable(f"{_connect_hint(host, port)} ({err})")
 
+    def _gateway_target(self) -> dict:
+        host = self.config['host']
+        _assert_public_host(host)
+        return {'host': host, 'port': int(self.config['port']), 'security': self.config['security'],
+                'username': self.config['username'], 'password': self.config['password']}
+
     def check_connection(self) -> None:
         """Logs in and disconnects without sending anything."""
+        if gateway_configured():
+            target = self._gateway_target()
+            answer = _gateway_call('/verify', target)
+            if not answer.get('ok'):
+                raise _gateway_failure(answer, target['host'], target['port'])
+            return
         server = self._connect()
         try:
             server.quit()
@@ -223,6 +281,13 @@ class SmtpProvider(EmailProvider):
         msg['Message-ID'] = make_msgid(domain=from_email.split('@')[-1])
         msg.set_content(_html_to_text(html))
         msg.add_alternative(html, subtype='html')
+
+        if gateway_configured():
+            target = self._gateway_target()
+            answer = _gateway_call('/send', {**target, 'from': from_email, 'to': [to], 'message': msg.as_string()})
+            if not answer.get('ok'):
+                raise _gateway_failure(answer, target['host'], target['port'])
+            return msg['Message-ID']
 
         server = self._connect()
         try:

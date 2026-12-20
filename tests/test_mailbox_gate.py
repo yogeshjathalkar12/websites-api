@@ -79,7 +79,7 @@ def test_one_mailbox_has_no_shared_number(monkeypatch):
 
 class Refusing(FakeDB):
     def __init__(self, error):
-        super().__init__({'raptor_users': [{'plan': 'Pro'}]})
+        super().__init__({'raptor_users': [{'plan': 'Brain'}]})
         self.error = error
 
     def table(self, name):

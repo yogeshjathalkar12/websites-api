@@ -329,7 +329,7 @@ class FakeDB:
 def db(monkeypatch):
     """A database where the signed-in user is on the Pro plan (connecting a
     mailbox is a Pro feature). Tests about other plans build their own."""
-    fake = FakeDB({'raptor_users': [{'plan': 'Pro'}]})
+    fake = FakeDB({'raptor_users': [{'plan': 'Reach'}]})
     monkeypatch.setattr(email_router, 'supabase', fake)
     monkeypatch.setattr(raptor_auth, 'supabase', fake)
     return fake
@@ -601,7 +601,7 @@ def _with_plan(monkeypatch, rows):
     return fake
 
 
-@pytest.mark.parametrize('rows', [[{'plan': 'Free'}], [{'plan': None}], [{}], [], [{'plan': 'free'}], [{'plan': 'Pro-ish'}], [{'plan': ''}]])
+@pytest.mark.parametrize('rows', [[{'plan': 'Free'}], [{'plan': None}], [{}], [], [{'plan': 'free'}], [{'plan': 'Pro-ish'}], [{'plan': ''}], [{'plan': 'Pro'}], [{'plan': 'Prime'}], [{'plan': 'Enterprise'}]])      # the earlier plan names open nothing since 2026-12-20
 def test_connecting_a_mailbox_is_refused_unless_the_plan_is_pro(monkeypatch, smtp_on, rows):
     fake = _with_plan(monkeypatch, rows)
     _resolve_to(monkeypatch, PUBLIC_IP)
@@ -611,7 +611,7 @@ def test_connecting_a_mailbox_is_refused_unless_the_plan_is_pro(monkeypatch, smt
     assert fake.inserted('email_accounts') == []
 
 
-@pytest.mark.parametrize('plan', ['Pro', 'pro', 'PRO'])
+@pytest.mark.parametrize('plan', ['Reach', 'reach', 'CORE', 'sdr', 'Brain'])
 def test_pro_in_any_case_may_connect(monkeypatch, smtp_on, plan):
     fake = _with_plan(monkeypatch, [{'plan': plan}])
     _resolve_to(monkeypatch, PUBLIC_IP)
@@ -657,7 +657,7 @@ def test_the_plan_is_looked_up_for_the_signed_in_user_only(monkeypatch, smtp_on)
         def eq(self, column, value):
             seen.append((self.table, column, value))
             return self
-    fake = FakeDB({'raptor_users': [{'plan': 'Pro'}]})
+    fake = FakeDB({'raptor_users': [{'plan': 'Reach'}]})
     fake.table = lambda name: Spy(fake, name)
     monkeypatch.setattr(email_router, 'supabase', fake)
     monkeypatch.setattr(raptor_auth, 'supabase', fake)

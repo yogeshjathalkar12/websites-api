@@ -145,7 +145,7 @@ def world(monkeypatch):
             {'user_id': 'gone', 'org_id': 'org-1', 'status': 'removed', 'is_owner': False, 'permissions': {'manage_automations': True}},
             {'user_id': 'other', 'org_id': 'org-2', 'status': 'active', 'is_owner': True, 'permissions': {}},
         ],
-        'raptor_users': [{'user_id': 'org-1', 'plan': 'Pro'}, {'user_id': 'org-2', 'plan': 'Free'}],
+        'raptor_users': [{'user_id': 'org-1', 'plan': 'Brain'}, {'user_id': 'org-2', 'plan': 'Free'}],
     })
     monkeypatch.setattr(raptor_auth, '_service_client', db)
     monkeypatch.setattr(raptor_auth, 'supabase', db)
