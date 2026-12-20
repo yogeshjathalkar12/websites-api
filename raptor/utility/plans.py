@@ -4,7 +4,7 @@ The same table lives in the database (db/migrations/2026-11-27_plans.sql in the 
 (raptor/core/plans.py) and in the web app (src/lib/plans.ts). A test in the Raptor repository checks that they agree.
 
 Works before and after that database change: without the new columns an account is judged by its plan name alone, so the earlier plans
-(Pro, Prime, Enterprise) keep everything and Free stays Free.
+(Pro, Prime, Enterprise) count as Free like any other unknown name: only the five plans of the pricing page open anything.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -17,10 +17,9 @@ RULES = {
     "core":  {"features": ALL_FEATURES[:4], "users": 3, "contacts": None, "researched": 200, "contacted": None, "credits": 1500},
     "sdr":   {"features": ALL_FEATURES[:5], "users": 5, "contacts": None, "researched": None, "contacted": 750, "credits": None},
     "brain": {"features": ALL_FEATURES, "users": 10, "contacts": None, "researched": None, "contacted": 1500, "credits": None},
-    "full":  {"features": ALL_FEATURES, "users": None, "contacts": None, "researched": None, "contacted": None, "credits": None},
 }
 LIMIT_NAMES = ("users", "contacts", "researched", "contacted", "credits")
-_KEYS = {"reach": "reach", "core": "core", "sdr": "sdr", "brain": "brain", "pro": "full", "prime": "full", "enterprise": "full"}
+_KEYS = {"reach": "reach", "core": "core", "sdr": "sdr", "brain": "brain"}      # the five plans of the pricing page; any other name (the old Pro, Prime, Enterprise too) counts as Free
 
 
 def plan_key(plan) -> str:
@@ -62,7 +61,7 @@ def entitlements(row, now=None) -> dict:
         for name in ("contacts", "researched", "contacted"):
             limits[name] = rules[name]
         limits["users"] = None if rules["users"] is None else rules["users"] + int(row.get("extra_users") or 0)
-        if key not in ("free", "full"):
+        if key != "free":
             agreed = row.get("monthly_credits")
             limits["credits"] = rules["credits"] if agreed is None else int(agreed)
     return {"plan": row.get("plan") or "Free", "key": key, "expired": expired, "grandfathered": bool(row.get("grandfathered")),

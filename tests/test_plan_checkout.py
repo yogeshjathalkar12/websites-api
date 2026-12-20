@@ -94,7 +94,7 @@ def test_closed_unless_opened(shop, monkeypatch):
 
 def test_the_price_is_the_servers_with_tax_when_set(shop, monkeypatch):
     out = pc.create_order(pc.OrderRequest(plan="Core", months=12), "boss")
-    assert out["amount"] == 25000000 and shop.orders[out["order_id"]]["notes"]["org_id"] == "org1"
+    assert out["amount"] == 40000000 and shop.orders[out["order_id"]]["notes"]["org_id"] == "org1"
     monkeypatch.setenv("PLAN_TAX_PERCENT", "18")
     assert pc.create_order(pc.OrderRequest(plan="Reach", months=1), "boss")["amount"] == 1770000
     for bad in ("junk", "-5", "90"):
@@ -116,7 +116,7 @@ def test_a_verified_payment_is_applied_once(shop, monkeypatch):
     monkeypatch.setenv("PLAN_CHECKOUT_OPEN", "0")                          # closing the shop does not cheat someone who paid
     assert pc.verify(paid(order), "boss")["applied"]
     assert pc.verify(paid(order), "boss")["already"]
-    assert shop.applied[0]["p_org"] == "org1" and shop.applied[0]["p_amount_paise"] == 2500000
+    assert shop.applied[0]["p_org"] == "org1" and shop.applied[0]["p_amount_paise"] == 4000000
 
 
 def test_false_payments_are_refused(shop):
@@ -126,7 +126,7 @@ def test_false_payments_are_refused(shop):
     refused(lambda: pc.verify(paid(order), "other"), 403, "another account")
     shop.orders[order]["amount"] = 100
     refused(lambda: pc.verify(paid(order), "boss"), 400, "amount")
-    shop.orders[order].update(amount=2500000, notes={"type": "topup", "org_id": "org1"})
+    shop.orders[order].update(amount=4000000, notes={"type": "topup", "org_id": "org1"})
     refused(lambda: pc.verify(paid(order), "boss"), 400, "not for a plan")
     shop.orders[order].update(notes={"type": "plan", "plan": "Core", "months": "1", "org_id": "org1"}, created_at=time.time() - 90000)
     refused(lambda: pc.verify(paid(order), "boss"), 410)

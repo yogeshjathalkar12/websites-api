@@ -29,7 +29,7 @@ def row(plan, **extra):
 @pytest.mark.parametrize("plan, automation, engine, sdr, brain", [
     ("Free", False, False, False, False), ("Reach", True, False, False, False), ("Core", True, True, False, False),
     ("SDR", True, True, True, False), ("Brain", True, True, True, True),
-    ("Pro", True, True, True, True), ("prime", True, True, True, True), ("Enterprise", True, True, True, True), ("Typo", False, False, False, False),
+    ("Pro", False, False, False, False), ("prime", False, False, False, False), ("Enterprise", False, False, False, False), ("Typo", False, False, False, False),
 ])
 def test_each_plan_has_exactly_its_features(plan, automation, engine, sdr, brain):
     got = plans.entitlements(row(plan), NOW)["features"]
@@ -39,7 +39,7 @@ def test_each_plan_has_exactly_its_features(plan, automation, engine, sdr, brain
 def test_limits_extra_users_and_agreed_credits():
     assert plans.entitlements(row("Free"), NOW)["limits"]["users"] == 3
     assert plans.entitlements(row("SDR", extra_users=2, monthly_credits=3000), NOW)["limits"] == {"users": 7, "contacts": None, "researched": None, "contacted": 750, "credits": 3000}
-    assert set(plans.entitlements(row("Pro"), NOW)["limits"].values()) == {None}
+    assert plans.entitlements(row("Pro"), NOW)["limits"]["users"] == 3                      # the earlier name is a plain Free account now
     assert set(plans.entitlements(row("Free", grandfathered=True), NOW)["limits"].values()) == {None}
     assert plans.entitlements(None, NOW)["limits"]["users"] == 3                          # no row yet: a new account
 
@@ -53,8 +53,8 @@ def test_an_ended_plan_is_free_after_three_days_and_blocks_nothing():
     assert plans.entitlements(row("Core", plan_expires_at="not a date"), NOW)["key"] == "core"
 
 
-def test_before_the_database_change_the_old_plan_names_behave_as_before():
-    assert "automation" in plans.entitlements({"plan": "Pro"}, NOW)["features"]
+def test_the_earlier_plan_names_open_nothing_even_before_the_database_change():
+    assert plans.entitlements({"plan": "Pro"}, NOW)["features"] == ["crm"]
     assert plans.entitlements({"plan": "Free"}, NOW)["features"] == ["crm"]
 
 
@@ -119,7 +119,6 @@ def test_seats_are_refused_only_when_the_plan_is_full():
     assert e.value.status_code == 409 and "3 users" in e.value.detail
     team_router._require_free_seat(Db(row=row("Core"), members=2), "org")
     team_router._require_free_seat(Db(row=row("Core", extra_users=1), members=3), "org")
-    team_router._require_free_seat(Db(row=row("Pro"), members=40), "org")
     team_router._require_free_seat(Db(row=row("Free", grandfathered=True), members=9), "org")
     team_router._require_free_seat(Db(row={"plan": "Free"}, members=9), "org")        # database change not run yet
     team_router._require_free_seat(Db(broken=True), "org")                            # left to the database's own check

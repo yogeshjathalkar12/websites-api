@@ -30,7 +30,7 @@ SUPABASE_KEY = os.environ.get("CRM_SUPABASE_KEY") or os.environ.get("SUPABASE_KE
 supabase: Optional[Client] = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
 # rupees, as published on the pricing page; raptor_plan_rules decides what each includes
-PRICES = {"Reach": {1: 15000, 12: 150000}, "Core": {1: 25000, 12: 250000}}
+PRICES = {"Reach": {1: 15000, 12: 150000}, "Core": {1: 40000, 12: 400000}}
 ORDER_VALID_SECONDS = 24 * 3600
 
 
