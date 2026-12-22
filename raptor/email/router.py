@@ -61,6 +61,7 @@ from . import crm_bridge
 from . import ab_testing
 from . import analytics
 from . import reputation
+from . import company_mail
 from . import sending
 from .spintax import render_email
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours, send_limit
@@ -547,6 +548,7 @@ def _send_one_batch(campaign_id: str) -> dict:
                 # Files picked for the campaign (campaign['attachments'], uploaded by the web app): an email never goes out without them.
                 extra = {'attachments': campaign['attachments']} if campaign.get('attachments') else {}
                 message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body, **extra)
+                company_mail.record_server_mail(account, contact['email'], subject, body, f"campaign:{recipient['id']}", 'campaign', campaign.get('name') or '')
                 supabase.table('email_campaign_recipients').update({
                     'status': 'sent', 'provider_message_id': message_id, 'sent_at': datetime.now(timezone.utc).isoformat(),
                 }).eq('id', recipient['id']).execute()
@@ -950,7 +952,7 @@ def _log_engagement_event(tracking_id: str, field: str, event_type: str) -> None
 
 
 @router.get("/track/open")
-def track_open(r: str, t: str):
+def track_open(r: str, t: str, request: Request):
     # Never error out of a tracking pixel request — a broken/blocked pixel
     # should just look like a blank image, not a visible failure anywhere.
     if tracking.verify_open_token(r, t):
@@ -958,7 +960,16 @@ def track_open(r: str, t: str):
             _log_engagement_event(r, 'opened_at', 'opened')
         except Exception as err:
             print(f"Failed to log open event for recipient {r}: {err}")
+        company_mail.count_open_ref(r, company_mail.via_from_user_agent(request.headers.get('user-agent', '')))     # the company inbox's own count (never raises)
     return Response(content=_PIXEL_GIF, media_type="image/gif", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/mail-open/{token}.gif")
+def mail_open(token: str, request: Request):
+    """The picture in mail a desktop app sent (company inbox). The token is a random one the sender's PC made for that single email; it counts an open and
+    answers with a blank picture whatever happens."""
+    company_mail.count_open_token(token, company_mail.via_from_user_agent(request.headers.get('user-agent', '')))
+    return Response(content=_PIXEL_GIF, media_type="image/gif", headers={"Cache-Control": "no-store, max-age=0"})
 
 
 @router.get("/track/click")

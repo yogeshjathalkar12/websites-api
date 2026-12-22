@@ -43,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 
 from raptor.utility.raptor_auth import supabase
 from . import tracking
+from . import company_mail
 from . import sequences
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider, get_or_create_contact
@@ -198,6 +199,7 @@ def process_due_trigger_events(limit: int = 25) -> dict:
         try:
             provider = get_ready_provider(account)
             message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+            company_mail.record_server_mail(account, contact['email'], subject, body, f"trigger:{event['id']}", 'trigger', trigger.get('name') or '')
 
             supabase.table('email_trigger_events').update({
                 'status': 'sent', 'sent_at': datetime.now(timezone.utc).isoformat(),

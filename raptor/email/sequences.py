@@ -54,6 +54,7 @@ from datetime import datetime, timedelta, timezone
 
 from raptor.utility.raptor_auth import supabase
 from . import tracking
+from . import company_mail
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours
@@ -330,6 +331,7 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
             try:
                 provider = get_ready_provider(account)
                 message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+                company_mail.record_server_mail(account, contact['email'], subject, body, f"sequence:{send_id}", 'sequence')
                 sent_at_dt = datetime.now(timezone.utc)
                 supabase.table('email_events').insert({
                     'account_id': account['id'], 'contact_email': contact['email'],

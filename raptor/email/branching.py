@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from raptor.utility.raptor_auth import supabase
 from . import tracking
+from . import company_mail
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours
@@ -172,6 +173,7 @@ def process_due_followups(limit: int = 100) -> dict:
             try:
                 provider = get_ready_provider(account)
                 message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+                company_mail.record_server_mail(account, contact['email'], subject, body, f"followup:{send_id}", 'followup')
                 _mark_evaluated(followup['id'], recipient['id'], True, 'sent',
                                  account_id=account['id'], contact_email=contact['email'],
                                  sent_at=datetime.now(timezone.utc).isoformat(), send_id=send_id)
