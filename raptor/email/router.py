@@ -473,6 +473,10 @@ def _send_one_batch(campaign_id: str) -> dict:
         variants_by_id = {v['id']: v for v in variants}
         if campaign['status'] == 'done':
             return {'skipped': 'already_done'}
+        if campaign.get('attachments') and account.get('provider') == 'smtp' and account.get('owner_id'):
+            problem = providers.attachment_problem(account['owner_id'], campaign['attachments'])
+            if problem:          # nobody is marked failed for it: the person fixes the campaign's files and sends again
+                return {'skipped': 'attachments_not_allowed', 'detail': problem}
         if not within_business_hours(account):
             return {'skipped': 'outside_business_hours'}
         limit = send_limit(account)
@@ -579,7 +583,10 @@ def trigger_send(campaign_id: str, user_id: str = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Campaign not found.")
     if campaign['email_accounts']['owner_id'] != user_id:
         raise HTTPException(status_code=403, detail="You don't own this campaign's sending account.")
-    return _send_one_batch(campaign_id)
+    out = _send_one_batch(campaign_id)
+    if out.get('skipped') == 'attachments_not_allowed':
+        raise HTTPException(status_code=400, detail=out['detail'])
+    return out
 
 
 @router.post("/campaigns/{campaign_id}/ab-test/declare-winner", dependencies=[Depends(pro_required)])

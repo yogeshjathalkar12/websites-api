@@ -169,6 +169,24 @@ def fetch_attachment(client, path: str) -> bytes:
     return data
 
 
+def attachment_problem(user_id, attachments) -> str:
+    """Answers BEFORE anything is sent whether the files of a campaign could go out from the server: '' when they look fine, otherwise the plain reason. Checks only
+    what the list itself says (own folder, count, allowed types, declared total); the real bytes are checked again at every send."""
+    try:
+        files = clean_attachments(user_id, attachments)
+        limit = _server_file_limit()
+        declared = sum(f['size'] for f in files)
+        if declared > limit:
+            return f"Files sent from the server can be {_mb(limit)} in all, and these are {_mb(declared)}. Send from the desktop app for bigger files."
+        for f in files:
+            name = _safe_filename(f['name'])
+            if (name.rsplit('.', 1)[-1].lower() if '.' in name else '') not in _ATTACHMENT_TYPES:
+                return f"{name} is not a kind of file that can be attached."
+    except AttachmentsNotSupported as err:
+        return str(err)
+    return ''
+
+
 def load_attachments(client, user_id, attachments) -> list:
     """[(file name, mime type, bytes)] for an email the server sends, checked: only the sender's own files, an allowed type whose first bytes match its name,
     and a total size the way this server sends can carry. Anything wrong refuses the email (it is never sent without its files)."""

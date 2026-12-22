@@ -256,3 +256,26 @@ def test_a_sender_that_cannot_carry_files_fails_the_email_it_never_sends_it_bare
     _provider_that(monkeypatch, refuse)
     out = email_router._send_one_batch('camp-1')
     assert out['sent'] == 0 and out['failed'] == 3
+
+
+def test_a_campaign_whose_files_cannot_go_from_the_server_is_held_before_any_recipient_is_touched(loop, monkeypatch):
+    seen = []
+    monkeypatch.setenv('MAIL_GATEWAY_URL', 'https://gw.example')
+    monkeypatch.setenv('MAIL_GATEWAY_SECRET', 's' * 30)
+    big = {**FILE, 'size': 3 * 1024 * 1024}
+    loop.data['email_campaigns'][0] = {**CAMPAIGN, 'attachments': [big], 'email_accounts': {**CAMPAIGN['email_accounts'], 'owner_id': 'user-1'}}
+    _provider_that(monkeypatch, lambda *a, **k: (seen.append(k), 'msg-id')[1])
+    out = email_router._send_one_batch('camp-1')
+    assert out['skipped'] == 'attachments_not_allowed' and 'desktop app' in out['detail'] and seen == []
+    assert loop.updates('email_campaign_recipients') == []                                  # nobody was marked failed
+    with pytest.raises(email_router.HTTPException) as caught:                                # the Send button says why
+        loop.data['email_campaigns'][0]['email_accounts']['owner_id'] = 'user-1'
+        email_router.trigger_send('camp-1', user_id='user-1')
+    assert caught.value.status_code == 400 and 'desktop app' in caught.value.detail
+
+
+def test_the_upfront_check_names_the_reason_and_passes_good_lists():
+    assert providers.attachment_problem('user-1', [{**FILE, 'size': 1000}]) == ''
+    assert 'own folder' in providers.attachment_problem('user-1', [{**FILE, 'path': 'user-2/a/b.pdf'}])
+    assert 'not a kind of file' in providers.attachment_problem('user-1', [{**FILE, 'path': 'user-1/a/run.exe', 'name': 'run.exe'}])
+    assert 'At most 5' in providers.attachment_problem('user-1', [FILE] * 6)
