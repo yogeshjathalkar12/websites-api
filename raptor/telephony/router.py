@@ -173,6 +173,19 @@ def _fields(body: ConnectionBody) -> dict:
             'settings': body.settings or {}, 'active': bool(body.active)}
 
 
+def _live_settings(settings: dict, user_id: str, existing: dict = None) -> dict:
+    """Who live coaching sends customers' own calls to can only be the person saving the form (or whoever it already was): nobody can point a company's calls
+    at somebody else's computer."""
+    out = dict(settings or {})
+    if not out.get('live_coaching'):
+        out.pop('live_user_id', None)
+        return out
+    before = (existing or {}).get('live_user_id')
+    if not before or out.get('live_user_id') != before:
+        out['live_user_id'] = str(user_id)
+    return out
+
+
 @router.post("/connections")
 def create_connection(body: ConnectionBody, request: Request, user_id: str = Depends(get_current_user)):
     _ready()
@@ -189,6 +202,7 @@ def create_connection(body: ConnectionBody, request: Request, user_id: str = Dep
     _validate(adapter, credentials, body.settings)
     cid = str(uuid.uuid4())
     row = {'id': cid, 'owner_id': member['org'], 'provider': adapter.name, 'hook_token_hash': hashlib.sha256(vault.hook_token(cid).encode()).hexdigest(), 'created_by': user_id, **_fields(body)}
+    row['settings'] = _live_settings(row['settings'], user_id)
     db.table('phone_connections').insert(row).execute()
     db.table('phone_connection_secrets').insert({'connection_id': cid, 'credentials_enc': vault.encrypt(credentials)}).execute()
     return _public(row, request, True)
@@ -207,6 +221,7 @@ def update_connection(connection_id: str, body: ConnectionBody, request: Request
     credentials = _clean_credentials(adapter, body.credentials, _credentials(db, connection_id))
     _validate(adapter, credentials, body.settings)
     fields = _fields(body)
+    fields['settings'] = _live_settings(fields['settings'], user_id, current.get('settings'))
     db.table('phone_connections').update(fields).eq('id', connection_id).execute()
     existing = db.table('phone_connection_secrets').select('connection_id').eq('connection_id', connection_id).limit(1).execute().data
     if existing:
@@ -362,7 +377,7 @@ def click_to_call(body: ClickToCall, request: Request, user_id: str = Depends(ge
     except ProviderError as err:
         raise HTTPException(status_code=502, detail=str(err))
     row = {'owner_id': member['org'], 'connection_id': connection['id'], 'provider_call_id': started['provider_call_id'], 'ref': ref, 'direction': 'outbound', 'status': 'ringing',
-           'customer_number': customer, 'agent_number': agent, 'contact_id': contact_id, 'started_at': datetime.now(timezone.utc).isoformat(), 'raw': {'started_by': 'raptor'}}
+           'customer_number': customer, 'agent_number': agent, 'contact_id': contact_id, 'started_at': datetime.now(timezone.utc).isoformat(), 'raw': {'started_by': 'raptor', 'started_by_user': str(user_id)}}
     inserted = db.table('phone_calls').insert(row).execute().data or [row]
     return {'call': inserted[0], 'message': 'Your phone will ring first; answer it and the customer is connected.'}
 
@@ -450,12 +465,13 @@ def _call_details(db, connection: dict, params: dict, start: dict) -> dict:
     ref = str(params.get('ref') or '')[:64]
     row = None
     if ref:
-        rows = db.table('phone_calls').select('direction, customer_number, contact_id').eq('connection_id', connection['id']).eq('ref', ref).limit(1).execute().data or []
+        rows = db.table('phone_calls').select('direction, customer_number, contact_id, raw').eq('connection_id', connection['id']).eq('ref', ref).limit(1).execute().data or []
         row = rows[0] if rows else None
     direction = (row or {}).get('direction') or ('inbound' if str(params.get('direction') or '') == 'inbound' else str(params.get('direction') or 'inbound'))
     number = (row or {}).get('customer_number') or common.normalize_number(start.get('from') if direction == 'inbound' else start.get('to'), connection.get('default_country') or 'IN') or None
     contact = (row or {}).get('contact_id') or (store.find_contact(db, connection['owner_id'], number) if number else None)
-    return {'direction': 'outbound' if direction == 'outbound' else 'inbound', 'number': number, 'contact_id': contact}
+    listener = str(((row or {}).get('raw') or {}).get('started_by_user') or '') or str((connection.get('settings') or {}).get('live_user_id') or '')
+    return {'direction': 'outbound' if direction == 'outbound' else 'inbound', 'number': number, 'contact_id': contact, 'listener': listener}
 
 
 @router.websocket("/stream/{connection_id}/{token}")
@@ -468,11 +484,11 @@ async def stream_audio(websocket: WebSocket, connection_id: str, token: str):
     if connection is None:
         await websocket.close(code=4403)
         return
-    owner, listener = str(connection['owner_id']), str((connection.get('settings') or {}).get('live_user_id') or '')
+    owner, listener = str(connection['owner_id']), ''
     await websocket.accept()
     call, voices, batch, direction = uuid.uuid4().hex, connection['provider'], None, 'outbound'
 
-    async def tell(message: dict) -> bool:
+    async def tell(message: dict) -> bool:          # `listener` is known once the provider's "start" has named the call
         desktop = relay_router.desktop_of(owner, listener)
         if desktop is None:
             return False
@@ -499,6 +515,7 @@ async def stream_audio(websocket: WebSocket, connection_id: str, token: str):
                 continue
             if event['type'] == 'start' and not started:
                 details = await asyncio.to_thread(_call_details, db, connection, event['params'], event)
+                listener = details.pop('listener')
                 direction, batch = details['direction'], live.Batcher(event['codec'], event['rate'])
                 started = await tell({'type': 'phone_audio_start', 'call': call, 'codec': event['codec'], 'rate': event['rate'], **details})
                 if not started:

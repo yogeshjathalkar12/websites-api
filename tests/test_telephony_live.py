@@ -219,3 +219,27 @@ def test_a_providers_request_naming_only_a_company_id_goes_nowhere_when_two_comp
             assert relay_router._only_desktop('default') is None                                                            # fail closed
         assert relay_router._only_desktop('nobody') is None
     assert relay_router.desktop_of('alice', 'alice') is None                                                                   # forgotten on disconnect
+
+
+# ---- whose computer -------------------------------------------------------------------------------------------------------------------------
+
+def test_a_call_a_rep_placed_is_heard_on_that_reps_computer_not_the_admins(world, monkeypatch):
+    rep = Desktop()
+    monkeypatch.setattr(relay_router, 'desktop_of', lambda scope, user: {(ORG, 'u1'): world.desktop, (ORG, 'rep-7'): rep}.get((scope, user)))
+    world.db.tables['phone_calls'][0]['raw'] = {'started_by': 'raptor', 'started_by_user': 'rep-7'}
+    with world.client.websocket_connect(world.url) as ws:
+        send(ws, event='start', start={'customParameters': {'ref': 'ref1'}})
+        send(ws, event='stop')
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_text()
+    assert [m['type'] for m in rep.messages] == ['phone_audio_start', 'phone_audio_stop'] and world.desktop.messages == []
+    assert 'listener' not in rep.messages[0]
+
+
+def test_nobody_can_send_customers_calls_to_somebody_elses_computer():
+    fix = telephony_router._live_settings
+    assert fix({'live_coaching': True, 'live_user_id': 'somebody-else'}, 'me')['live_user_id'] == 'me'
+    assert fix({'live_coaching': True}, 'me', {'live_user_id': 'them'})['live_user_id'] == 'me'                 # ticked afresh
+    assert fix({'live_coaching': True, 'live_user_id': 'them'}, 'me', {'live_user_id': 'them'})['live_user_id'] == 'them'   # another admin saves the form: unchanged
+    assert fix({'live_coaching': True, 'live_user_id': 'x'}, 'me', {'live_user_id': 'them'})['live_user_id'] == 'me'
+    assert 'live_user_id' not in fix({'live_coaching': False, 'live_user_id': 'them'}, 'me')
