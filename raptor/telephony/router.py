@@ -9,6 +9,7 @@
   GET    /calls/{id}/audio                   the recording, fetched with the keys and passed through (never stored here): used by the desktop app that transcribes it
   POST   /calls/{id}/lookup-recording        ask the provider for a recording the webhook did not carry
 Everything signed-in is the Core plan and up (calls belong to the sales engine). TELEPHONY_KEY_ENCRYPTION_SECRET must be set or the feature says it is not set up."""
+import asyncio
 import hashlib
 import json
 import logging
@@ -18,13 +19,14 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qs
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from raptor.telephony import adapters, common, store, vault
+from raptor import relay_router
+from raptor.telephony import adapters, common, live, store, vault
 from raptor.telephony.adapters import generic
-from raptor.telephony.adapters.base import ProviderError, http
+from raptor.telephony.adapters.base import ProviderError, http, live_on
 from raptor.utility import raptor_auth
 from raptor.utility.raptor_auth import get_current_user
 
@@ -85,9 +87,14 @@ def hook_url(connection_id: str, request: Optional[Request] = None) -> str:
     return f"{public_base(request)}/api/raptor/telephony/hook/{connection_id}/{vault.hook_token(connection_id)}"
 
 
+def stream_url(connection_id: str, request: Optional[Request] = None) -> str:
+    return hook_url(connection_id, request).replace('https://', 'wss://').replace('http://', 'ws://').replace('/hook/', '/stream/')
+
+
 def _public(connection: dict, request=None, secrets_saved: bool = False) -> dict:
+    live_capable = getattr(adapters.ADAPTERS.get(connection.get('provider')), 'supports_live', False)
     return {**{k: connection.get(k) for k in ('id', 'provider', 'label', 'default_country', 'timezone', 'agent_number', 'caller_id', 'settings', 'active', 'created_at', 'last_event_at')},
-            'hook_url': hook_url(connection['id'], request), 'has_credentials': secrets_saved}
+            'hook_url': hook_url(connection['id'], request), 'stream_url': stream_url(connection['id'], request) if live_capable else None, 'has_credentials': secrets_saved}
 
 
 def _credentials(db, connection_id: str) -> dict:
@@ -134,7 +141,7 @@ def _connection_for(db, org: str, connection_id: str) -> dict:
 def list_providers(user_id: str = Depends(get_current_user)):
     return {'ready': vault.configured(), 'providers': [
         {'name': a.name, 'label': a.label, 'summary': a.summary, 'credential_fields': a.credential_fields, 'setting_fields': a.setting_fields,
-         'click_to_call': a.supports_click_to_call, 'recordings': a.supports_recording, 'setup_steps': a.setup_steps, 'verified_against': a.verified_against}
+         'click_to_call': a.supports_click_to_call, 'recordings': a.supports_recording, 'live_audio': a.supports_live, 'setup_steps': a.setup_steps, 'verified_against': a.verified_against}
         for a in adapters.ADAPTERS.values()]}
 
 
@@ -424,3 +431,97 @@ def lookup_recording(call_id: str, user_id: str = Depends(get_current_user)):
     row = store.build_row(call, common.CallEvent(provider_call_id=call['provider_call_id'], recording_ref=ref), connection)
     db.table('phone_calls').update(row).eq('id', call['id']).execute()
     return {'found': True}
+
+
+# ---------------------------------------------------------------------------
+# live audio of a call, to one person's desktop (raptor/telephony/live.py)
+# ---------------------------------------------------------------------------
+
+def _live_context(db, connection_id: str) -> Optional[dict]:
+    rows = db.table('phone_connections').select('*').eq('id', connection_id).limit(1).execute().data or []
+    connection = rows[0] if rows else None
+    if not connection or not connection.get('active') or connection.get('provider') not in live.SUPPORTED or not live_on(connection.get('settings') or {}):
+        return None
+    return connection
+
+
+def _call_details(db, connection: dict, params: dict, start: dict) -> dict:
+    """Who the call is with: the row click-to-call made (by its reference), else the numbers the provider named."""
+    ref = str(params.get('ref') or '')[:64]
+    row = None
+    if ref:
+        rows = db.table('phone_calls').select('direction, customer_number, contact_id').eq('connection_id', connection['id']).eq('ref', ref).limit(1).execute().data or []
+        row = rows[0] if rows else None
+    direction = (row or {}).get('direction') or ('inbound' if str(params.get('direction') or '') == 'inbound' else str(params.get('direction') or 'inbound'))
+    number = (row or {}).get('customer_number') or common.normalize_number(start.get('from') if direction == 'inbound' else start.get('to'), connection.get('default_country') or 'IN') or None
+    contact = (row or {}).get('contact_id') or (store.find_contact(db, connection['owner_id'], number) if number else None)
+    return {'direction': 'outbound' if direction == 'outbound' else 'inbound', 'number': number, 'contact_id': contact}
+
+
+@router.websocket("/stream/{connection_id}/{token}")
+async def stream_audio(websocket: WebSocket, connection_id: str, token: str):
+    if not vault.configured() or not vault.check_hook_token(connection_id, token):
+        await websocket.close(code=4404)
+        return
+    db = _db()
+    connection = await asyncio.to_thread(_live_context, db, connection_id)
+    if connection is None:
+        await websocket.close(code=4403)
+        return
+    owner, listener = str(connection['owner_id']), str((connection.get('settings') or {}).get('live_user_id') or '')
+    await websocket.accept()
+    call, voices, batch, direction = uuid.uuid4().hex, connection['provider'], None, 'outbound'
+
+    async def tell(message: dict) -> bool:
+        desktop = relay_router.desktop_of(owner, listener)
+        if desktop is None:
+            return False
+        try:
+            await desktop.send_text(json.dumps(message))
+            return True
+        except Exception:
+            return False
+
+    started = False
+    try:
+        while True:
+            try:
+                raw = await websocket.receive_text()
+            except (KeyError, TypeError):
+                continue                                            # a binary message is not part of these protocols
+            if len(raw) > live.MAX_FRAME_BYTES * 2:
+                continue
+            try:
+                event = live.parse(voices, json.loads(raw))
+            except ValueError:
+                continue
+            if not event:
+                continue
+            if event['type'] == 'start' and not started:
+                details = await asyncio.to_thread(_call_details, db, connection, event['params'], event)
+                direction, batch = details['direction'], live.Batcher(event['codec'], event['rate'])
+                started = await tell({'type': 'phone_audio_start', 'call': call, 'codec': event['codec'], 'rate': event['rate'], **details})
+                if not started:
+                    break                                           # the person's computer is not connected: nothing to do with the audio
+            elif event['type'] == 'media' and started:
+                for voice, data in batch.add(live.who(voices, direction, event['track']), event['data']):
+                    if not await tell(live.audio_message(call, voice, data)):
+                        started = False
+                        break
+                if not started:
+                    break
+            elif event['type'] == 'stop':
+                break
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("A call's audio stream stopped unexpectedly (connection %s)", connection_id)
+    finally:
+        if started:
+            for voice, data in (batch.flush() if batch else []):
+                await tell(live.audio_message(call, voice, data))
+            await tell({'type': 'phone_audio_stop', 'call': call})
+    try:
+        await websocket.close()
+    except Exception:
+        pass

@@ -20,12 +20,19 @@ def http(method: str, url: str, **kwargs):
         raise ProviderError(f"Could not reach the phone provider ({err.__class__.__name__}).") from err
 
 
+def live_on(settings: dict) -> bool:
+    """Live coaching is streamed only when it was switched on, by a known person, AND the owner confirmed callers are told about recording."""
+    s = settings or {}
+    return bool(s.get('live_coaching') and s.get('live_user_id') and s.get('recording_consent'))
+
+
 def field_spec(name, label, secret=False, required=True, help=''):
     return {'name': name, 'label': label, 'secret': secret, 'required': required, 'help': help}
 
 
 class Adapter:
     name = ''
+    supports_live = False          # can stream a call's audio while it is going on (raptor/telephony/live.py)
     label = ''
     summary = ''
     credential_fields = []         # [field_spec]: what the person pastes from their provider's portal

@@ -14,7 +14,7 @@ import hmac
 from xml.sax.saxutils import escape
 
 from raptor.telephony import common as c
-from raptor.telephony.adapters.base import Adapter, ProviderError, field_spec, http, need
+from raptor.telephony.adapters.base import Adapter, ProviderError, field_spec, http, need, live_on
 
 API = 'https://api.twilio.com/2010-04-01'
 
@@ -27,6 +27,7 @@ def signature(url: str, params: dict, auth_token: str) -> str:
 
 class Twilio(Adapter):
     name = 'twilio'
+    supports_live = True
     label = 'Twilio'
     summary = 'Click-to-call with two-channel recordings, inbound and outbound call log.'
     supports_click_to_call = True
@@ -92,7 +93,12 @@ class Twilio(Adapter):
         if not caller_id:
             raise ProviderError("Enter your Twilio number as the Caller ID of this connection first.")
         callback = f"{hook_url}?ref={ref}"
-        twiml = f'<Response><Dial answerOnBridge="true" callerId="{escape(caller_id)}"><Number>{escape(customer_number)}</Number></Dial></Response>'
+        stream = ''
+        if live_on(settings):                       # the desktop of the person who switched live coaching on hears the call while it happens
+            address = hook_url.replace('https://', 'wss://').replace('http://', 'ws://').replace('/hook/', '/stream/')
+            stream = (f'<Start><Stream url="{escape(address)}" track="both_tracks"><Parameter name="direction" value="outbound"/>'
+                      f'<Parameter name="ref" value="{escape(ref)}"/></Stream></Start>')
+        twiml = f'<Response>{stream}<Dial answerOnBridge="true" callerId="{escape(caller_id)}"><Number>{escape(customer_number)}</Number></Dial></Response>'
         form = [('To', agent_number), ('From', caller_id), ('Twiml', twiml), ('Record', 'true'), ('RecordingChannels', 'dual'),
                 ('RecordingStatusCallback', callback), ('RecordingStatusCallbackEvent', 'completed'), ('StatusCallback', callback), ('StatusCallbackEvent', 'completed')]
         res = http('POST', f"{API}/Accounts/{sid}/Calls.json", data=form, auth=(sid, token))

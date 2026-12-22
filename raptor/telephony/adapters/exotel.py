@@ -17,6 +17,7 @@ from raptor.telephony.adapters.base import Adapter, ProviderError, field_spec, h
 
 class Exotel(Adapter):
     name = 'exotel'
+    supports_live = True           # the Stream applet, added by the person to their own call flow
     label = 'Exotel'
     summary = 'Click-to-call (rings the agent, then the customer), call log with dual-channel recordings.'
     supports_click_to_call = True

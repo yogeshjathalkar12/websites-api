@@ -102,18 +102,39 @@ def _verify_token(token: str, client_id: str) -> dict:
     of_the_organization = status == "active" and bool(member.get("client_id")) and member["client_id"] == client_id
     if client_id not in client_ids and not of_the_organization:
         raise ValueError("You do not have access to this client's data.")
-    return payload
+    # WHO a connection belongs to. The login claim puts the placeholder company "default" on every account, so a company id alone must never pair two
+    # connections: the slot is keyed by the organization (or the person, when there is none) as well.
+    scope = str(member.get("org_id") or "") if status == "active" else ""
+    return {**payload, "relay_scope": scope or str(payload.get("sub") or "")}
 
 
-# client_id -> {"desktop": WebSocket|None, "mobile": WebSocket|None}
+# "<organization or person>|<client_id>" -> {"desktop": WebSocket|None, "mobile": WebSocket|None}
 _pairs: dict = {}
+# (organization or person, person) -> the desktop connection of that person, for things addressed to one person (live phone audio)
+_desktops: dict = {}
 
 
-def _slot(client_id: str) -> dict:
-    return _pairs.setdefault(client_id, {"desktop": None, "mobile": None})
+def _key(scope: str, client_id: str) -> str:
+    return f"{scope}|{client_id}"
 
 
-automate_relay.get_desktop = lambda client_id: (_pairs.get(client_id) or {}).get("desktop")
+def _slot(key: str) -> dict:
+    return _pairs.setdefault(key, {"desktop": None, "mobile": None})
+
+
+def _only_desktop(client_id: str):
+    """The one connected desktop for a company id, or None when there is none OR more than one could be meant (a phone provider's request names only the
+    company id; sending it to the wrong company's computer would be worse than not sending it)."""
+    found = [s["desktop"] for k, s in _pairs.items() if k.split("|", 1)[-1] == client_id and s["desktop"] is not None]
+    return found[0] if len(found) == 1 else None
+
+
+def desktop_of(scope: str, user_id: str):
+    """The desktop app connection of one person in an organization (None when that person's computer is not connected)."""
+    return _desktops.get((scope, user_id))
+
+
+automate_relay.get_desktop = _only_desktop
 
 
 @router.get("/relay/health")
@@ -133,14 +154,18 @@ async def relay(
         return
 
     try:
-        await asyncio.to_thread(_verify_token, token, client_id)
+        who = await asyncio.to_thread(_verify_token, token, client_id)
     except ValueError as e:
         log.warning(f"Relay auth rejected for client {client_id} role {role}: {e}")
         await websocket.close(code=4401)
         return
 
     await websocket.accept()
-    slot = _slot(client_id)
+    scope, person = who.get("relay_scope") or "", str(who.get("sub") or "")
+    key = _key(scope, client_id)
+    slot = _slot(key)
+    if role == "desktop":
+        _desktops[(scope, person)] = websocket
 
     # Only one connection per role per client_id — a second connect (e.g. a
     # reconnect after a network blip) replaces the stale one rather than
@@ -198,6 +223,8 @@ async def relay(
     except WebSocketDisconnect:
         pass
     finally:
+        if _desktops.get((scope, person)) is websocket:
+            _desktops.pop((scope, person), None)
         if slot[role] is websocket:
             slot[role] = None
             if role == "desktop":
@@ -209,5 +236,5 @@ async def relay(
             except Exception:
                 pass
         if slot["desktop"] is None and slot["mobile"] is None:
-            _pairs.pop(client_id, None)
+            _pairs.pop(key, None)
         log.info(f"[{client_id}] {role} disconnected")
