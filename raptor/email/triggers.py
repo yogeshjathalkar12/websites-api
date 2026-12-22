@@ -44,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 from raptor.utility.raptor_auth import supabase
 from . import tracking
 from . import company_mail
+from . import providers
 from . import sequences
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider, get_or_create_contact
@@ -92,6 +93,11 @@ def emit_event(account_id: str, event_key: str, contact_email: str,
             print(f"Skipping trigger {trig['id']} for event '{event_key}' ({contact_email}): {err}")
 
     return {'event_key': event_key, 'matched_triggers': len(triggers), 'enqueued': enqueued}
+
+
+def _hold_event(event: dict) -> None:
+    later = (datetime.now(timezone.utc) + timedelta(minutes=providers.HOLD_MINUTES)).isoformat()
+    supabase.table('email_trigger_events').update({'scheduled_for': later}).eq('id', event['id']).execute()
 
 
 def process_due_trigger_events(limit: int = 25) -> dict:
@@ -184,6 +190,12 @@ def process_due_trigger_events(limit: int = 25) -> dict:
                 results['skipped_no_capacity'] += 1
                 continue
 
+        files = trigger.get('attachments') or None
+        if providers.files_hold_reason(account, files):
+            _hold_event(event)          # the event stays pending and is tried again later: nothing goes without its files
+            results['held_attachments'] = results.get('held_attachments', 0) + 1
+            continue
+
         contact = get_or_create_contact(account['id'], event['contact_email'])
         unsub_link = unsubscribe_url(account['id'], contact['email'])
 
@@ -198,7 +210,8 @@ def process_due_trigger_events(limit: int = 25) -> dict:
 
         try:
             provider = get_ready_provider(account)
-            message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+            extra = {'attachments': files} if files else {}
+            message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body, **extra)
             company_mail.record_server_mail(account, contact['email'], subject, body, f"trigger:{event['id']}", 'trigger', trigger.get('name') or '')
 
             supabase.table('email_trigger_events').update({
@@ -209,6 +222,10 @@ def process_due_trigger_events(limit: int = 25) -> dict:
                 'event_type': 'trigger_sent', 'provider_message_id': message_id,
             }).execute()
             results['sent'] += 1
+        except providers.AttachmentsNotSupported as err:
+            _hold_event(event)
+            results['held_attachments'] = results.get('held_attachments', 0) + 1
+            print(f"A trigger email is waiting for its files: {err}")
         except Exception as err:
             supabase.table('email_trigger_events').update({'status': 'failed'}).eq('id', event['id']).execute()
             results['failed'] += 1

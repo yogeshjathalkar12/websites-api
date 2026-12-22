@@ -187,6 +187,16 @@ def attachment_problem(user_id, attachments) -> str:
     return ''
 
 
+def files_hold_reason(account: dict, attachments) -> str:
+    """Why the files of one email cannot go from this account right now ('' = go ahead). Only a server mailbox has a size limit here: the desktop relay has its own."""
+    if not attachments or (account or {}).get('provider') != 'smtp' or not account.get('owner_id'):
+        return ''
+    return attachment_problem(account['owner_id'], attachments)
+
+
+HOLD_MINUTES = 60      # how long an email whose files cannot go waits before it is tried again
+
+
 def load_attachments(client, user_id, attachments) -> list:
     """[(file name, mime type, bytes)] for an email the server sends, checked: only the sender's own files, an allowed type whose first bytes match its name,
     and a total size the way this server sends can carry. Anything wrong refuses the email (it is never sent without its files)."""

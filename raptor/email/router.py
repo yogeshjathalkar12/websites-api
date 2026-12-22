@@ -474,10 +474,9 @@ def _send_one_batch(campaign_id: str) -> dict:
         variants_by_id = {v['id']: v for v in variants}
         if campaign['status'] == 'done':
             return {'skipped': 'already_done'}
-        if campaign.get('attachments') and account.get('provider') == 'smtp' and account.get('owner_id'):
-            problem = providers.attachment_problem(account['owner_id'], campaign['attachments'])
-            if problem:          # nobody is marked failed for it: the person fixes the campaign's files and sends again
-                return {'skipped': 'attachments_not_allowed', 'detail': problem}
+        problem = providers.files_hold_reason(account, campaign.get('attachments'))
+        if problem:              # nobody is marked failed for it: the person fixes the campaign's files and sends again
+            return {'skipped': 'attachments_not_allowed', 'detail': problem}
         if not within_business_hours(account):
             return {'skipped': 'outside_business_hours'}
         limit = send_limit(account)

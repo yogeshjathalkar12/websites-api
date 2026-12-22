@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from raptor.utility.raptor_auth import supabase
 from . import tracking
 from . import company_mail
+from . import providers
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours
@@ -93,6 +94,11 @@ def process_due_followups(limit: int = 100) -> dict:
 
         campaign = followup['email_campaigns']
         account = campaign['email_accounts']
+        files = followup.get('attachments') or None
+        if providers.files_hold_reason(account, files):
+            # nobody is recorded for this follow-up, so a later run tries them all again once the files can go
+            results['held_attachments'] = results.get('held_attachments', 0) + 1
+            continue
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=followup['wait_hours'])).isoformat()
 
         eligible = (
@@ -172,7 +178,8 @@ def process_due_followups(limit: int = 100) -> dict:
 
             try:
                 provider = get_ready_provider(account)
-                message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+                extra = {'attachments': files} if files else {}
+                message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body, **extra)
                 company_mail.record_server_mail(account, contact['email'], subject, body, f"followup:{send_id}", 'followup')
                 _mark_evaluated(followup['id'], recipient['id'], True, 'sent',
                                  account_id=account['id'], contact_email=contact['email'],
@@ -182,6 +189,10 @@ def process_due_followups(limit: int = 100) -> dict:
                     'event_type': 'followup_sent', 'provider_message_id': message_id,
                 }).execute()
                 results['sent'] += 1
+            except providers.AttachmentsNotSupported as err:
+                results['held_attachments'] = results.get('held_attachments', 0) + 1
+                print(f"A follow-up is waiting for its files: {err}")
+                continue
             except Exception as err:
                 _mark_evaluated(followup['id'], recipient['id'], True, 'failed',
                                  account_id=account['id'], contact_email=contact['email'], send_id=send_id)

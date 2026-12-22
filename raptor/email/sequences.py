@@ -55,6 +55,7 @@ from datetime import datetime, timedelta, timezone
 from raptor.utility.raptor_auth import supabase
 from . import tracking
 from . import company_mail
+from . import providers
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours
@@ -200,6 +201,12 @@ def _advance_enrollment(enrollment: dict, steps: list) -> None:
         ).eq('id', enrollment['id']).execute()
 
 
+def _hold_enrollment(enrollment: dict) -> None:
+    """Tries this person again in a while (their files could not go now). Nothing else about the enrollment changes."""
+    later = (datetime.now(timezone.utc) + timedelta(minutes=providers.HOLD_MINUTES)).isoformat()
+    supabase.table('email_sequence_enrollments').update({'next_send_at': later}).eq('id', enrollment['id']).execute()
+
+
 def process_due_sequence_steps(limit: int = 100) -> dict:
     results = {
         'sent': 0, 'completed': 0, 'stopped_suppressed': 0,
@@ -315,6 +322,14 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                     results['skipped_no_capacity'] += 1
                     continue
 
+            # The files of this step go with every email of it. If they cannot (too big, gone), this person waits: nothing goes without its files.
+            files = step.get('attachments') or None
+            if providers.files_hold_reason(account, files):
+                _hold_enrollment(enrollment)
+                results['held_attachments'] = results.get('held_attachments', 0) + 1
+                processed += 1
+                continue
+
             unsub_link = unsubscribe_url(account['id'], contact['email'])
             subject = render_email(step['subject'], contact, unsub_link)
             body = render_email(step['body_html'], contact, unsub_link)
@@ -330,7 +345,8 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
 
             try:
                 provider = get_ready_provider(account)
-                message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body)
+                extra = {'attachments': files} if files else {}
+                message_id = provider.send(account['from_email'], account['from_name'], contact['email'], subject, body, **extra)
                 company_mail.record_server_mail(account, contact['email'], subject, body, f"sequence:{send_id}", 'sequence')
                 sent_at_dt = datetime.now(timezone.utc)
                 supabase.table('email_events').insert({
@@ -345,6 +361,10 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                 }).execute()
                 _advance_or_branch(enrollment, steps, branches_by_step, sent_at_dt)
                 results['sent'] += 1
+            except providers.AttachmentsNotSupported as err:
+                _hold_enrollment(enrollment)
+                results['held_attachments'] = results.get('held_attachments', 0) + 1
+                print(f"A sequence step is waiting for its files: {err}")
             except Exception as err:
                 supabase.table('email_sequence_sends').insert({
                     'id': send_id, 'enrollment_id': enrollment['id'], 'step_id': step['id'],
