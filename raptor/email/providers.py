@@ -23,6 +23,7 @@ import re
 import smtplib
 import socket
 import ssl
+import time
 from abc import ABC, abstractmethod
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
@@ -70,6 +71,128 @@ def clean_attachments(user_id: str, attachments) -> list:
         if not path.startswith(f"{user_id}/") or '..' in path or path.endswith('/') or len(path) > 300:
             raise AttachmentsNotSupported("One of the files is not stored in your own folder, so the email was not sent.")
         out.append({'path': path, 'name': str(a.get('name') or 'file')[:120], 'size': int(a.get('size') or 0), 'mime': str(a.get('mime') or '')[:100]})
+    return out
+
+
+# ───────────────────────── files on mail the SERVER sends ─────────────────────────
+# (the web app uploads them to the private bucket, see db/migrations/2026-12-07_b_relay_attachments.sql). The relay carries files too, by handing the list to the
+# desktop app; this is the part for mail that leaves from here. The same rules as the desktop engine's library (raptor/outreach/attachments.py): a short list of
+# document and picture types, and the first bytes must match the file's name.
+
+ATTACHMENT_BUCKET = 'relay-attachments'
+GATEWAY_DEFAULT_KB = 600                        # a FREE Cloudflare Worker may use only a few milliseconds of CPU, which a larger message can exceed
+GATEWAY_CEILING_KB = 2048                       # the Worker takes at most 3 MB of request, and a file grows by a third once it is text
+DIRECT_MAX_BYTES = 10 * 1024 * 1024
+_CACHE_SECONDS = 600
+_CACHE_MAX_BYTES = 30 * 1024 * 1024
+_file_cache: dict = {}                          # path -> (when, bytes): one campaign sends the same file to many people
+
+_ATTACHMENT_TYPES = {
+    'pdf': ('application/pdf', 'pdf'),
+    'doc': ('application/msword', 'ole'), 'xls': ('application/vnd.ms-excel', 'ole'), 'ppt': ('application/vnd.ms-powerpoint', 'ole'),
+    'docx': ('application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'zip'),
+    'xlsx': ('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'zip'),
+    'pptx': ('application/vnd.openxmlformats-officedocument.presentationml.presentation', 'zip'),
+    'csv': ('text/csv', 'text'), 'txt': ('text/plain', 'text'),
+    'png': ('image/png', 'png'), 'jpg': ('image/jpeg', 'jpg'), 'jpeg': ('image/jpeg', 'jpg'), 'gif': ('image/gif', 'gif'), 'webp': ('image/webp', 'webp'),
+}
+
+
+def _looks_like(kind: str, data: bytes) -> bool:
+    if kind == 'pdf':
+        return b'%PDF-' in data[:1024]
+    if kind == 'ole':
+        return data[:8] == bytes.fromhex('d0cf11e0a1b11ae1')
+    if kind == 'zip':
+        return data[:4] == b'PK\x03\x04'
+    if kind == 'png':
+        return data[:8] == b'\x89PNG\r\n\x1a\n'
+    if kind == 'jpg':
+        return data[:3] == b'\xff\xd8\xff'
+    if kind == 'gif':
+        return data[:6] in (b'GIF87a', b'GIF89a')
+    if kind == 'webp':
+        return data[:4] == b'RIFF' and data[8:12] == b'WEBP'
+    return b'\x00' not in data[:4096]            # text
+
+
+def _safe_filename(name: str) -> str:
+    base = re.sub(r'[\x00-\x1f\x7f"<>|*?:]', '', str(name or '').replace('\\', '/').split('/')[-1]).strip(' .')
+    return base[:120] or 'file'
+
+
+def _server_file_limit() -> int:
+    """Total size of the files of one email. Through the gateway it is MAIL_GATEWAY_MAX_FILE_KB (default 600; raise it on a paid Worker, never above 2048)."""
+    if not gateway_configured():
+        return DIRECT_MAX_BYTES
+    try:
+        kb = int(os.environ.get('MAIL_GATEWAY_MAX_FILE_KB') or GATEWAY_DEFAULT_KB)
+    except ValueError:
+        kb = GATEWAY_DEFAULT_KB
+    return max(50, min(kb, GATEWAY_CEILING_KB)) * 1024
+
+
+def _mb(n: int) -> str:
+    return f"{n / (1024 * 1024):.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
+
+
+def _is_missing(err: Exception) -> bool:
+    text = f"{getattr(err, 'status', '')} {getattr(err, 'code', '')} {err}".lower()
+    return 'not found' in text or '404' in text or 'no such' in text
+
+
+def _remember_file(path: str, data: bytes) -> None:
+    now = time.time()
+    for key in [k for k, (at, _) in _file_cache.items() if now - at > _CACHE_SECONDS]:
+        _file_cache.pop(key, None)
+    if sum(len(v) for _, v in _file_cache.values()) + len(data) > _CACHE_MAX_BYTES:
+        _file_cache.clear()
+    _file_cache[path] = (now, data)
+
+
+def fetch_attachment(client, path: str) -> bytes:
+    """The bytes of one stored file (`client`: the database client, or a function that gives it, called only when the file is not already remembered). A file that is gone raises AttachmentsNotSupported (the email must not go out without it); a storage hiccup raises
+    ProviderUnavailable (the campaign waits and tries again; nobody is marked failed for it)."""
+    hit = _file_cache.get(path)
+    if hit and time.time() - hit[0] <= _CACHE_SECONDS:
+        return hit[1]
+    try:
+        data = (client() if callable(client) else client).storage.from_(ATTACHMENT_BUCKET).download(path)
+    except Exception as err:
+        if _is_missing(err):
+            raise AttachmentsNotSupported("One of the files is no longer stored, so the email was not sent.") from err
+        raise ProviderUnavailable(f"Could not fetch the files for the email: {err}") from err
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise AttachmentsNotSupported("One of the files is empty or missing, so the email was not sent.")
+    data = bytes(data)
+    _remember_file(path, data)
+    return data
+
+
+def load_attachments(client, user_id, attachments) -> list:
+    """[(file name, mime type, bytes)] for an email the server sends, checked: only the sender's own files, an allowed type whose first bytes match its name,
+    and a total size the way this server sends can carry. Anything wrong refuses the email (it is never sent without its files)."""
+    if not user_id:
+        raise AttachmentsNotSupported("These files cannot be sent because the sender of this account is not known, so the email was not sent.")
+    files = clean_attachments(user_id, attachments)
+    limit = _server_file_limit()
+    declared = sum(f['size'] for f in files)
+    if declared > limit:
+        raise AttachmentsNotSupported(f"Files sent from the server can be {_mb(limit)} in all, and these are {_mb(declared)}. Send from the desktop app for bigger files.")
+    out, total = [], 0
+    for f in files:
+        name = _safe_filename(f['name'])
+        extension = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+        if extension not in _ATTACHMENT_TYPES:
+            raise AttachmentsNotSupported(f"{name} is not a kind of file that can be attached.")
+        mime, kind = _ATTACHMENT_TYPES[extension]
+        data = fetch_attachment(client, f['path'])
+        total += len(data)
+        if total > limit:
+            raise AttachmentsNotSupported(f"Files sent from the server can be {_mb(limit)} in all, and these are {_mb(total)}. Send from the desktop app for bigger files.")
+        if not _looks_like(kind, data):
+            raise AttachmentsNotSupported(f"{name} is not the kind of file its name says, so the email was not sent.")
+        out.append((name, mime, data))
     return out
 
 
@@ -219,13 +342,23 @@ def _html_to_text(html: str) -> str:
 
 
 class SmtpProvider(EmailProvider):
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, user_id=None, db=None):
         """config: host, port, username, security ('starttls' | 'ssl') and
-        password (already decrypted, held only in memory)."""
+        password (already decrypted, held only in memory). user_id: the account's owner, whose own folder of the file bucket the email's files must be in."""
         missing = [k for k in ('host', 'port', 'username', 'security', 'password') if not config.get(k)]
         if missing:
             raise ValueError(f"SMTP account is missing: {', '.join(missing)}.")
         self.config = config
+        self.user_id = user_id
+        self._db = db
+
+    def _storage_client(self):
+        if self._db is not None:
+            return self._db
+        from raptor.utility.raptor_auth import supabase  # imported late: keeps this module importable without a database
+        if not supabase:
+            raise ProviderUnavailable("The database is not reachable right now, so the files could not be fetched.")
+        return supabase
 
     def _connect(self):
         host, port = self.config['host'], int(self.config['port'])
@@ -271,8 +404,7 @@ class SmtpProvider(EmailProvider):
             pass
 
     def send(self, from_email: str, from_name: str, to: str, subject: str, html: str, attachments=None) -> str:
-        if attachments:
-            raise AttachmentsNotSupported("Files can only go with email that is sent through your desktop app. This account sends from the server.")
+        parts = load_attachments(self._storage_client, self.user_id, attachments) if attachments else []
         msg = EmailMessage()
         msg['Subject'] = subject
         msg['From'] = formataddr((from_name, from_email))
@@ -281,6 +413,9 @@ class SmtpProvider(EmailProvider):
         msg['Message-ID'] = make_msgid(domain=from_email.split('@')[-1])
         msg.set_content(_html_to_text(html))
         msg.add_alternative(html, subtype='html')
+        for file_name, mime, data in parts:
+            main, _, sub = mime.partition('/')
+            msg.add_attachment(data, maintype=main, subtype=sub, filename=file_name)
 
         if gateway_configured():
             target = self._gateway_target()
@@ -369,7 +504,7 @@ def get_provider(account: dict) -> EmailProvider:
     if account['provider'] == 'smtp':
         config = dict(account.get('smtp_config') or {})
         config['password'] = account.get('api_key')
-        return SmtpProvider(config)
+        return SmtpProvider(config, user_id=account.get('owner_id'))
     if account['provider'] == 'desktop':
         return DesktopRelayProvider(account)
     raise ValueError(f"Unknown provider: {account['provider']}")

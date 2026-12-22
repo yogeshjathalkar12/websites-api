@@ -103,6 +103,6 @@ def test_a_gateway_that_is_down_or_misconfigured_never_marks_a_recipient_failed(
         provider().send('me@gmail.com', 'R', 'b@acme.com', 'Hi', '<p>Hi</p>')
 
 
-def test_files_still_cannot_go_through_the_gateway(gateway):
+def test_files_are_refused_when_the_sender_of_the_mailbox_is_not_known(gateway):
     with pytest.raises(providers.AttachmentsNotSupported):
         provider().send('me@gmail.com', 'R', 'b@acme.com', 'Hi', '<p>Hi</p>', attachments=[{'path': 'x/y', 'name': 'a.pdf'}])

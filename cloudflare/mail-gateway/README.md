@@ -45,3 +45,12 @@ Try it with your own mailbox: web app > Email automation > connect a Gmail accou
 ## If the free Worker cannot do it
 Other free ways, each with a catch: send over Gmail's / Microsoft's web APIs (needs the OAuth apps and, for reading replies on Gmail, a paid security
 review); a free VM that allows mail ports (Oracle Always Free: asks for a card to sign up); keep using the desktop relay.
+
+## Files on mail (attachments)
+
+Campaigns written in the web app can carry files when they are sent through this gateway (the server builds the whole message, files included, and this Worker only
+moves it). Because a **free** Cloudflare Worker may use only a few milliseconds of CPU, and a message with a file is megabytes of text, the server allows
+**600 KB of files in all per email** by default. Larger sends are refused with a plain message (the email is never sent without its files). On a paid Worker you
+can raise it: set `MAIL_GATEWAY_MAX_FILE_KB` on the server (never above 2048; the Worker takes at most 3 MB of request). If a Worker runs out of CPU, the server
+sees a gateway that does not answer properly and the campaign waits and tries again later. `prepareData` in `worker.js` was made cheaper for this; paste the new
+`worker.js` into Cloudflare to get it (it works the same either way for mail without files).

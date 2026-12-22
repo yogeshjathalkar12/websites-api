@@ -147,10 +147,11 @@ async function login(smtp, hello, username, password) {
   if (reply.code !== 235) throw new GatewayError('auth', reply.code, 'The mail server rejected the username or password.');
 }
 
-// Dot-stuffing and CRLF line ends, as the DATA command requires.
+// Dot-stuffing and CRLF line ends, as the DATA command requires. Two passes over the text and no per-line work: a message with a file is megabytes long,
+// and a free Worker is allowed only a few milliseconds of CPU (the earlier split/map/join version took about twice as long).
 export function prepareData(message) {
-  const lines = String(message).replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').map((l) => (l.startsWith('.') ? '.' + l : l));
-  return lines.join('\r\n').replace(/(\r\n)+$/, '') + '\r\n.\r\n';
+  const text = String(message).replace(/\r\n?|\n/g, '\r\n').replace(/\r\n\./g, '\r\n..');
+  return (text.startsWith('.') ? '.' + text : text).replace(/(\r\n)+$/, '') + '\r\n.\r\n';
 }
 
 const address = (value) => {
