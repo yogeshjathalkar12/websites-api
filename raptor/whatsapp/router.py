@@ -81,8 +81,9 @@ def create_account(payload: dict = Body(...), user_id: str = Depends(get_current
         'catalog_id': (payload.get('catalog_id') or '').strip() or None,
     }
     taken = supabase.table('whatsapp_accounts').select('owner_id').eq('phone_number_id', row['phone_number_id']).execute().data or []
-    if any(t.get('owner_id') != user_id for t in taken):
-        raise HTTPException(status_code=409, detail="That WhatsApp number is already connected to another Raptor account.")
+    if taken:
+        where = "another Raptor account" if any(t.get('owner_id') != user_id for t in taken) else "this account"
+        raise HTTPException(status_code=409, detail=f"That WhatsApp number is already connected to {where}.")
     _prove_number(row['phone_number_id'], payload['access_token'].strip())
     app_secret = str(payload.get('app_secret') or '').strip()
     if app_secret:
