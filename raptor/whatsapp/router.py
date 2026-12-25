@@ -356,8 +356,8 @@ def _log_interaction(crm_contact_id: str | None, direction: str, content: str) -
 # Broadcasts
 # ---------------------------------------------------------------------------
 
-NO_WA_RECIPIENTS = ("Nobody is in this broadcast's audience, so nothing was sent. Add contacts to this WhatsApp number's list (the button "
-                    "\"Add my CRM contacts\"), or check the audience tag.")
+NO_WA_RECIPIENTS = ("Nobody in this broadcast's audience is confirmed as having agreed to your messages, so nothing was sent. Use the button "
+                    "\"Add my CRM contacts\" to confirm them, or check the audience tag.")
 
 
 def _ensure_broadcast_audience(broadcast: dict) -> bool:
