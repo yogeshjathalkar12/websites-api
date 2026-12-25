@@ -120,13 +120,15 @@ def test_a_broadcast_gets_its_audience_and_never_finishes_with_nobody(monkeypatc
     broadcast = {'id': 'b1', 'account_id': 'a1', 'audience_tag': None}
     db = wa_db(monkeypatch)
     assert wa._ensure_broadcast_audience(broadcast) is False
-    db.data['whatsapp_contacts'] = [{'id': 'c1', 'account_id': 'a1'}, {'id': 'c2', 'account_id': 'someone-else'}]
+    db.data['whatsapp_contacts'] = [{'id': 'c1', 'account_id': 'a1', 'consented_at': 'x'}, {'id': 'c2', 'account_id': 'someone-else', 'consented_at': 'x'},
+                                    {'id': 'copied-without-asking', 'account_id': 'a1'}]
     assert wa._ensure_broadcast_audience(broadcast) is True
     assert [r['contact_id'] for r in db.data['whatsapp_broadcast_recipients']] == ['c1']
 
 
 def test_only_your_own_contacts_can_be_enrolled(monkeypatch):
-    db = wa_db(monkeypatch, whatsapp_contacts=[{'id': 'c1', 'account_id': 'a1'}, {'id': 'c2', 'account_id': 'someone-else'}],
+    db = wa_db(monkeypatch, whatsapp_contacts=[{'id': 'c1', 'account_id': 'a1', 'consented_at': 'x'}, {'id': 'c2', 'account_id': 'someone-else', 'consented_at': 'x'},
+                                                  {'id': 'c3', 'account_id': 'a1'}],
                whatsapp_sequences=[{'id': 's1', 'account_id': 'a1', 'whatsapp_accounts': {'owner_id': 'me'}}])
 
     class One(Query):
@@ -135,7 +137,7 @@ def test_only_your_own_contacts_can_be_enrolled(monkeypatch):
             return self
 
     monkeypatch.setattr(db, 'table', lambda name: One(db, name))
-    assert wa.enroll_contacts('s1', {'contact_ids': ['c1', 'c2']}, 'me') == {'enrolled': 1, 'already_enrolled': 0}
+    assert wa.enroll_contacts('s1', {'contact_ids': ['c1', 'c2', 'c3']}, 'me') == {'enrolled': 1, 'already_enrolled': 0, 'not_confirmed': 1}
 
 
 def test_a_failing_step_waits_and_does_not_stop_the_others(monkeypatch):
@@ -265,3 +267,11 @@ def test_a_second_account_on_a_number_does_not_take_the_messages(monkeypatch):
                       'statuses': [{'recipient_id': '919999999999', 'status': 'read', 'id': 'wamid.2'}]}}]}]}).encode()
     asyncio.run(wa.inbound_webhook(Req(body), signed(body, 'the-server-app-secret')))
     assert [e['account_id'] for e in db.data['whatsapp_events']] == ['first']
+
+
+def test_a_copied_contact_is_confirmed_in_the_form_whatsapp_uses(monkeypatch):
+    db = wa_db(monkeypatch, whatsapp_contacts=[{'id': 'raw', 'account_id': 'a1', 'phone': '98765 43210', 'tags': []}])
+    out = wa.add_contacts('a1', {'consent': True, 'contacts': [{'phone': '98765 43210', 'tags': ['lead']}]}, 'me')
+    row = db.data['whatsapp_contacts'][0]
+    assert out['confirmed'] == 1 and out['added'] == 0 and len(db.data['whatsapp_contacts']) == 1
+    assert row['phone'] == '919876543210' and row['consented_at'] and row['tags'] == ['lead']

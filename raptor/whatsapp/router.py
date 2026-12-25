@@ -175,26 +175,44 @@ def add_contacts(account_id: str, payload: dict = Body(...), user_id: str = Depe
         for i in range(0, len(asked), 200):
             rows = supabase.table('contacts').select('id, owner_id').in_('id', asked[i:i + 200]).execute().data or []
             mine.update(r['id'] for r in rows if r.get('owner_id') in owners)
-    there = {re.sub(r'\D', '', str(r['phone'])) for r in all_rows(lambda: supabase.table('whatsapp_contacts').select('phone').eq('account_id', account_id))}
-    new, already, unusable = [], 0, 0
+    # A database rule copies every CRM contact with a phone into this list without asking anybody, so being in the list is not consent.
+    # Broadcasts and sequences only go to rows marked here, where the person confirming them said these people agreed.
+    now_iso = datetime.now(timezone.utc).isoformat()
+    existing: dict = {}
+    for row in all_rows(lambda: supabase.table('whatsapp_contacts').select('id, phone, tags, consented_at').eq('account_id', account_id)):
+        key = _wa_phone(row['phone'], payload.get('country_code'))
+        if key:
+            existing.setdefault(key, []).append(row)
+    new, seen, confirmed, already, unusable = [], set(), 0, 0, 0
     for person in people:
         phone = _wa_phone(person.get('phone'), payload.get('country_code'))
         if not phone:
             unusable += 1
             continue
-        if phone in there:
-            already += 1
+        if phone in seen:
             continue
-        there.add(phone)
+        seen.add(phone)
+        tags = [str(t).strip()[:40] for t in (person.get('tags') or []) if str(t).strip()][:20]
+        rows = existing.get(phone)
+        if rows:
+            row = next((r for r in rows if r.get('consented_at')), None) or next((r for r in rows if r['phone'] == phone), rows[0])
+            if row.get('consented_at') and set(tags) <= set(row.get('tags') or []):
+                already += 1
+                continue
+            values = {'consented_at': row.get('consented_at') or now_iso, 'tags': sorted(set(row.get('tags') or []) | set(tags))[:20]}
+            if not any(r['phone'] == phone for r in rows):
+                values['phone'] = phone          # stored the way WhatsApp reports it, so a STOP from this number matches
+            supabase.table('whatsapp_contacts').update(values).eq('id', row['id']).execute()
+            confirmed += 1
+            continue
         link = str(person.get('crm_contact_id') or '')
         new.append({'account_id': account_id, 'phone': phone,
                     'first_name': str(person.get('first_name') or '').strip()[:200] or None,
                     'last_name': str(person.get('last_name') or '').strip()[:200] or None,
-                    'tags': [str(t).strip()[:40] for t in (person.get('tags') or []) if str(t).strip()][:20],
-                    'crm_contact_id': link if link in mine else None})
+                    'tags': tags, 'crm_contact_id': link if link in mine else None, 'consented_at': now_iso})
     for i in range(0, len(new), 500):
         supabase.table('whatsapp_contacts').insert(new[i:i + 500]).execute()
-    return {'added': len(new), 'already_there': already, 'without_usable_phone': unusable, 'total': len(there)}
+    return {'added': len(new), 'confirmed': confirmed, 'already_there': already, 'without_usable_phone': unusable, 'total': len(set(existing) | seen)}
 
 
 def _within_business_hours(account: dict) -> bool:
@@ -348,10 +366,10 @@ def _ensure_broadcast_audience(broadcast: dict) -> bool:
         return True
 
     def query():
-        q = supabase.table('whatsapp_contacts').select('id').eq('account_id', broadcast['account_id'])
+        q = supabase.table('whatsapp_contacts').select('id, consented_at').eq('account_id', broadcast['account_id'])
         return q.contains('tags', [broadcast['audience_tag']]) if broadcast.get('audience_tag') else q
 
-    rows = [{'broadcast_id': broadcast['id'], 'contact_id': r['id'], 'status': 'pending'} for r in all_rows(query)]
+    rows = [{'broadcast_id': broadcast['id'], 'contact_id': r['id'], 'status': 'pending'} for r in all_rows(query) if r.get('consented_at')]
     for i in range(0, len(rows), 500):
         supabase.table('whatsapp_broadcast_recipients').insert(rows[i:i + 500]).execute()
     return bool(rows)
@@ -396,7 +414,7 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
         sent, failed, skipped = 0, 0, 0
         for recipient in recipients:
             contact = recipient['whatsapp_contacts']
-            if contact['phone'] in suppressed:
+            if contact['phone'] in suppressed or _wa_phone(contact['phone']) in suppressed:
                 supabase.table('whatsapp_broadcast_recipients').update({'status': 'skipped_suppressed'}).eq('id', recipient['id']).execute()
                 skipped += 1
                 continue
@@ -591,14 +609,16 @@ def enroll_contacts(sequence_id: str, payload: dict = Body(...), user_id: str = 
         raise HTTPException(status_code=403, detail="You don't own this sequence's account.")
 
     wanted = [str(c) for c in (payload.get('contact_ids') or [])][:5000]
-    own = {r['id'] for r in all_rows(lambda: supabase.table('whatsapp_contacts').select('id').eq('account_id', sequence['account_id']))}
+    listed = all_rows(lambda: supabase.table('whatsapp_contacts').select('id, consented_at').eq('account_id', sequence['account_id']))
+    own = {r['id'] for r in listed if r.get('consented_at')}
+    unconfirmed = {r['id'] for r in listed} - own
     already = {r['contact_id'] for r in all_rows(lambda: supabase.table('whatsapp_sequence_enrollments').select('id, contact_id').eq('sequence_id', sequence_id))}
     now_iso = datetime.now(timezone.utc).isoformat()
     rows = [{'sequence_id': sequence_id, 'contact_id': cid, 'current_step': 0, 'next_send_at': now_iso, 'status': 'active'}
             for cid in dict.fromkeys(wanted) if cid in own and cid not in already]         # somebody else's contact is never enrolled
     for i in range(0, len(rows), 500):
         supabase.table('whatsapp_sequence_enrollments').insert(rows[i:i + 500]).execute()
-    return {'enrolled': len(rows), 'already_enrolled': len(already & set(wanted))}
+    return {'enrolled': len(rows), 'already_enrolled': len(already & set(wanted)), 'not_confirmed': len(unconfirmed & set(wanted))}
 
 
 SEQUENCE_LOOK_AT = 200       # due rows looked at in one run, oldest first, so one customer's waiting rows do not hide the others
@@ -634,7 +654,8 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
             continue
         processed += 1
 
-        if supabase.table('whatsapp_suppressions').select('id').eq('account_id', account['id']).eq('phone', contact['phone']).limit(1).execute().data:
+        forms = list({contact['phone'], _wa_phone(contact['phone']) or contact['phone']})
+        if supabase.table('whatsapp_suppressions').select('id').eq('account_id', account['id']).in_('phone', forms).limit(1).execute().data:
             change(enrollment['id'], {'status': 'stopped'})
             suppressed_count += 1
             continue
