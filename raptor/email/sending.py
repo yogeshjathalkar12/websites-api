@@ -10,6 +10,7 @@ identical copy-pasted blocks in three places, which is exactly the kind
 of duplication worth pulling out before a fourth copy shows up.
 """
 import os
+from urllib.parse import urlencode
 
 from raptor.utility.raptor_auth import supabase
 from . import key_vault
@@ -19,7 +20,8 @@ from .security import sign_unsubscribe_token
 
 def unsubscribe_url(account_id: str, email: str) -> str:
     token = sign_unsubscribe_token(account_id, email)
-    return f"{os.environ['APP_BASE_URL']}/unsubscribe?account={account_id}&email={email}&token={token}"
+    query = urlencode({"account": account_id, "email": email, "token": token})      # a "+" in an address must arrive as a "+"
+    return f"{os.environ['APP_BASE_URL']}/unsubscribe?{query}"
 
 
 def get_ready_provider(account: dict):
