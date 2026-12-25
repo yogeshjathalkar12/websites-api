@@ -11,6 +11,8 @@
   Recordings        RecordingUrl is an mp3. Public or authenticated and expiry are not documented (a pre-signed variant lasts 5 to 60 minutes): tried with the keys, then without
   Uncertain         the documentation shows both .../Calls/connect and .../Calls/connect.json
 """
+from urllib.parse import urlparse
+
 from raptor.telephony import common as c
 from raptor.telephony.adapters.base import Adapter, ProviderError, field_spec, http, need
 
@@ -97,7 +99,11 @@ class Exotel(Adapter):
         url = c.clean(call.get('recording_ref'))
         if not url.startswith('http'):
             return []
-        return [{'url': url, 'auth': self._auth(credentials), 'headers': {}, 'params': {}}, {'url': url, 'auth': None, 'headers': {}, 'params': {}}]
+        plain = {'url': url, 'auth': None, 'headers': {}, 'params': {}}
+        host = (urlparse(url).hostname or '').lower()
+        if not (host.endswith('.exotel.com') or host.endswith('.exotel.in')):
+            return [plain]                          # the keys are only ever sent to Exotel itself
+        return [{'url': url, 'auth': self._auth(credentials), 'headers': {}, 'params': {}}, plain]
 
     def lookup_recording(self, credentials, settings, call):
         res = http('GET', f"{self._base(credentials, settings)}/Calls/{call.get('provider_call_id')}.json", params={'details': 'true'}, auth=self._auth(credentials))

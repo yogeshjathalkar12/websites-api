@@ -57,7 +57,6 @@ from . import event_sources
 from . import branching
 from . import sequences
 from . import segments
-from . import crm_bridge
 from . import ab_testing
 from . import analytics
 from . import reputation
@@ -782,76 +781,6 @@ def ab_test_tick():
     /reputation-tick this isn't doing DNS lookups or a heavy scan, just
     checking a handful of AB-enabled campaigns' elapsed time."""
     return ab_testing.check_and_finalize_due_tests()
-
-
-# ---------------------------------------------------------------------------
-# CRM marketing bridge — CrmMarketing.tsx's "Send Broadcast" button used to
-# just insert a fake 'sent' row into campaign_emails and stop. This is the
-# real send it was missing.
-# ---------------------------------------------------------------------------
-
-@router.post("/crm/dispatch", dependencies=[Depends(pro_required)])
-def crm_dispatch(payload: dict = Body(...), user_id: str = Depends(get_current_user)):
-    """Resolves a CRM audience_list's filter against the CRM's own
-    contacts table, provisions matching people as email_contacts under
-    the chosen sending account (matched/created by email — see
-    sending.get_or_create_contact), creates a real email_campaigns row
-    with those exact recipients pre-populated, and sends the first batch
-    immediately — functionally identical to clicking 'Send Now' on a
-    campaign created the normal way, just entered from the CRM side."""
-    account_id = str(payload.get('account_id', '')).strip()
-    audience_list_id = str(payload.get('audience_list_id', '')).strip()
-    subject = str(payload.get('subject', '')).strip()
-    body_html = str(payload.get('body_html', '')).strip()
-    if not account_id or not audience_list_id or not subject or not body_html:
-        raise HTTPException(status_code=400, detail="account_id, audience_list_id, subject, and body_html are all required.")
-
-    account = supabase.table('email_accounts').select('owner_id').eq('id', account_id).single().execute().data
-    if not account:
-        raise HTTPException(status_code=404, detail="Sending account not found.")
-    if account['owner_id'] != user_id:
-        raise HTTPException(status_code=403, detail="You don't own this sending account.")
-
-    audience_list = supabase.table('audience_lists').select('*').eq('id', audience_list_id).single().execute().data
-    if not audience_list:
-        raise HTTPException(status_code=404, detail="Audience segment not found.")
-
-    matched = crm_bridge.resolve_audience_list_contacts(audience_list.get('filter_rules'))
-    matched_with_email = [c for c in matched if c.get('email')]
-    skipped_no_email = len(matched) - len(matched_with_email)
-    if not matched_with_email:
-        return {
-            'dispatched': False, 'reason': 'no_matching_contacts_with_email',
-            'matched': len(matched), 'skipped_no_email': skipped_no_email,
-        }
-
-    if '{{unsubscribe_url}}' not in body_html:
-        # CRM users typing a quick broadcast aren't expected to know this
-        # rule the way someone building a campaign in the Email tool
-        # would — append a minimal footer rather than silently refusing
-        # to send, same principle as everywhere else that requires it.
-        body_html += '\n\n<p style="font-size:12px;color:#888;"><a href="{{unsubscribe_url}}">Unsubscribe</a></p>'
-
-    email_contacts = [sending.get_or_create_contact(account_id, c['email'].strip().lower()) for c in matched_with_email]
-
-    campaign = supabase.table('email_campaigns').insert({
-        'account_id': account_id,
-        'name': f"CRM dispatch: {subject}"[:120],
-        'subject': subject,
-        'body_html': body_html,
-        'status': 'draft',
-    }).execute().data[0]
-
-    rows = [{'campaign_id': campaign['id'], 'contact_id': ec['id'], 'status': 'pending'} for ec in email_contacts]
-    for i in range(0, len(rows), 500):
-        supabase.table('email_campaign_recipients').insert(rows[i:i + 500]).execute()
-
-    first_batch = _send_one_batch(campaign['id'])
-    return {
-        'dispatched': True, 'campaign_id': campaign['id'],
-        'matched_contacts': len(email_contacts), 'skipped_no_email': skipped_no_email,
-        'first_batch': first_batch,
-    }
 
 
 # ---------------------------------------------------------------------------

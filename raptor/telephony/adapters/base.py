@@ -2,7 +2,11 @@
 
 An adapter turns the provider's webhook into CallEvents (parse), can start a call (click_to_call, when the provider has such an API), says where a recording can
 be fetched (recording_requests) and checks that the keys work (test). All network calls go through http() so tests can stand in for the provider."""
+from urllib.parse import urljoin, urlparse
+
 import requests
+
+from raptor.connections.net import ConnectorError, assert_public_url
 
 TIMEOUT = 25
 
@@ -12,10 +16,27 @@ class ProviderError(Exception):
 
 
 def http(method: str, url: str, **kwargs):
-    """requests.request with a timeout; tests replace this function."""
+    """requests.request with a timeout; tests replace this function. Addresses here can come from a customer's settings or webhook, so only public https
+    addresses are called, and every redirect is checked again (the Authorization header and login are not carried to another host)."""
     kwargs.setdefault('timeout', TIMEOUT)
+    kwargs['allow_redirects'] = False
     try:
-        return requests.request(method, url, **kwargs)
+        current = assert_public_url(url)
+        for _ in range(4):
+            res = requests.request(method, current, **kwargs)
+            location = res.headers.get('Location')
+            if method.upper() != 'GET' or res.status_code not in (301, 302, 303, 307, 308) or not location:
+                return res
+            res.close()
+            nxt = assert_public_url(urljoin(current, location))
+            if urlparse(nxt).hostname != urlparse(current).hostname:
+                kwargs.pop('auth', None)
+                kwargs['headers'] = {k: v for k, v in (kwargs.get('headers') or {}).items() if k.lower() != 'authorization'}
+            kwargs.pop('params', None)
+            current = nxt
+        raise ProviderError("The phone provider's address redirected too many times.")
+    except ConnectorError as err:
+        raise ProviderError(str(err)) from err
     except requests.RequestException as err:
         raise ProviderError(f"Could not reach the phone provider ({err.__class__.__name__}).") from err
 
