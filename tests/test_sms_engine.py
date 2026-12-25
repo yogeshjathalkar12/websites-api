@@ -740,3 +740,10 @@ def test_webhook_setup_points_the_twilio_number_at_raptor_and_remembers_it(api, 
     assert done['configured'] is True
     assert twilio.posts[0][1] == {'SmsUrl': f'{PUBLIC}/api/raptor/sms/hook/{CONN_ID}/inbound', 'SmsMethod': 'POST'}
     assert db.tables['connections'][0]['config']['webhook_set'] is True
+
+
+def test_a_paused_connection_still_honours_stop(twilio):
+    db = make_db()
+    out = engine.ingest_inbound(db, connection(), SECRET, {'From': '+919876543210', 'Body': 'STOP', 'MessageSid': 'SMp1'}, PUBLIC, now=INSIDE, quiet=True)
+    assert out['action'] == 'optout' and engine.is_opted_out(db, ORG, '+919876543210')
+    assert engine.ingest_inbound(db, connection(), SECRET, {'From': '+919876543211', 'Body': 'price?', 'MessageSid': 'SMp2'}, PUBLIC, now=INSIDE, quiet=True)['action'] == 'stored'
