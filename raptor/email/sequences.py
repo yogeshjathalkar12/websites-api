@@ -53,6 +53,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from raptor.utility.raptor_auth import supabase
+from raptor.utility.paging import all_rows
 from . import tracking
 from . import company_mail
 from . import providers
@@ -266,10 +267,7 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
         if not due:
             continue
 
-        suppressed_emails = {
-            row['email'] for row in
-            supabase.table('email_suppressions').select('email').eq('account_id', account['id']).execute().data
-        }
+        suppressed_emails = {row['email'] for row in all_rows(lambda: supabase.table('email_suppressions').select('email').eq('account_id', account['id']))}
 
         for enrollment in due:
             if processed >= limit:

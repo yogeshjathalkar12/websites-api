@@ -18,15 +18,38 @@ chat-completions call per provider (each already supports multi-message
 arrays) would be the natural next step if this proves useful. Good enough
 for a v1; not a place to over-build before anyone's used it once.
 """
-from fastapi import APIRouter, HTTPException, Depends, Body
+import os
+import uuid
 
-from raptor.utility.raptor_auth import get_current_user, pro_required, supabase
+import httpx
+from fastapi import APIRouter, HTTPException, Depends, Body
+from fastapi.security import HTTPAuthorizationCredentials
+
+from raptor.utility.raptor_auth import get_current_user, pro_required, supabase, security, SUPABASE_URL, SUPABASE_KEY
 from raptor.ai_integration import key_vault
 from raptor.ai_integration.providers import call_text, ProviderError, PROVIDER_CAPABILITIES
 
 router = APIRouter()
 
 MAX_HISTORY_MESSAGES = 20  # bounds prompt growth — long sessions truncate to the most recent turns
+
+
+def _deal_for_caller(deal_id, token: str):
+    """The deal as the CALLER may see it: read with their own sign-in, so the database's company and visibility rules apply. Never read
+    a deal with the server's key here, which would give anybody who knows an id another company's deal."""
+    try:
+        deal_id = str(uuid.UUID(str(deal_id)))
+    except ValueError:
+        return None
+    try:
+        res = httpx.get(f"{SUPABASE_URL}/rest/v1/deals", timeout=15,
+                        params={'id': f'eq.{deal_id}', 'select': '*,companies(name),contacts(name)', 'limit': '1'},
+                        headers={'apikey': os.environ.get('SUPABASE_ANON_KEY') or SUPABASE_KEY, 'Authorization': f'Bearer {token}'})
+        res.raise_for_status()
+        rows = res.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=502, detail="Could not read that deal right now. Try again in a minute.")
+    return rows[0] if rows else None
 
 
 def _build_roleplay_prompt(deal: dict, extra_context: str) -> str:
@@ -58,7 +81,8 @@ def status():
 
 
 @router.post("/sessions", dependencies=[Depends(pro_required)])
-def create_session(payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+def create_session(payload: dict = Body(...), user_id: str = Depends(get_current_user),
+                   credentials: HTTPAuthorizationCredentials = Depends(security)):
     """
     Body: {
       "mode": "lead_roleplay" | "coaching",
@@ -82,7 +106,7 @@ def create_session(payload: dict = Body(...), user_id: str = Depends(get_current
         deal_id = payload.get('deal_id')
         if not deal_id:
             raise HTTPException(status_code=400, detail="deal_id is required for lead_roleplay mode.")
-        deal = supabase.table('deals').select('*, companies(name), contacts(name)').eq('id', deal_id).single().execute().data
+        deal = _deal_for_caller(deal_id, credentials.credentials)
         if not deal:
             raise HTTPException(status_code=404, detail="Deal not found.")
         system_prompt = _build_roleplay_prompt(deal, payload.get('extra_context', ''))

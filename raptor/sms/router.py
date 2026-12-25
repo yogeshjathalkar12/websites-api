@@ -403,10 +403,9 @@ async def _verified(request: Request, connection_id: str, kind: str):
 @router.post("/hook/{connection_id}/inbound", include_in_schema=False)
 async def hook_inbound(connection_id: str, request: Request):
     connection, secret, form = await _verified(request, connection_id, "inbound")
-    if connection.get("status") == "paused":
-        return Response(EMPTY_TWIML, media_type="text/xml")
+    paused = connection.get("status") == "paused"
     try:
-        engine.ingest_inbound(_db(), connection, secret, form, _public(), record=_record_for(connection))
+        engine.ingest_inbound(_db(), connection, secret, form, _public(), record=_record_for(connection), quiet=paused)
     except Exception:
         log.exception("inbound text for connection %s could not be processed", connection_id)    # Twilio must still get a 200
     return Response(EMPTY_TWIML, media_type="text/xml")

@@ -31,27 +31,18 @@ it a genuinely bigger feature than tags or campaign engagement — left
 for later rather than bolted on half-finished here.
 """
 from raptor.utility.raptor_auth import supabase
+from raptor.utility.paging import all_rows
 
 
 def _condition_contact_ids(account_id: str, condition: dict) -> set:
     ctype = condition.get('type')
 
     if ctype == 'tag':
-        rows = (
-            supabase.table('email_contacts')
-            .select('id')
-            .eq('account_id', account_id)
-            .contains('tags', [condition['tag']])
-            .execute()
-            .data
-        ) or []
+        rows = all_rows(lambda: supabase.table('email_contacts').select('id').eq('account_id', account_id).contains('tags', [condition['tag']]))
         return {r['id'] for r in rows}
 
     if ctype == 'not_tag':
-        all_ids = {
-            r['id'] for r in
-            supabase.table('email_contacts').select('id').eq('account_id', account_id).execute().data or []
-        }
+        all_ids = {r['id'] for r in all_rows(lambda: supabase.table('email_contacts').select('id').eq('account_id', account_id))}
         return all_ids - _condition_contact_ids(account_id, {'type': 'tag', 'tag': condition['tag']})
 
     if ctype in ('opened_campaign', 'not_opened_campaign', 'clicked_campaign', 'not_clicked_campaign'):
@@ -59,14 +50,7 @@ def _condition_contact_ids(account_id: str, condition: dict) -> set:
         if not campaign_id:
             return set()
         field = 'opened_at' if 'opened' in ctype else 'clicked_at'
-        recipients = (
-            supabase.table('email_campaign_recipients')
-            .select(f'contact_id, {field}')
-            .eq('campaign_id', campaign_id)
-            .eq('status', 'sent')
-            .execute()
-            .data
-        ) or []
+        recipients = all_rows(lambda: supabase.table('email_campaign_recipients').select(f'contact_id, {field}').eq('campaign_id', campaign_id).eq('status', 'sent'))
         matched = {r['contact_id'] for r in recipients if r.get(field)}
         if ctype.startswith('not_'):
             all_sent = {r['contact_id'] for r in recipients}
@@ -90,7 +74,10 @@ def resolve_segment_rules(account_id: str, rules: dict) -> list:
 
     if not combined:
         return []
-    return supabase.table('email_contacts').select('*').in_('id', list(combined)).execute().data or []
+    ids, found = list(combined), []
+    for i in range(0, len(ids), 200):          # a few at a time: thousands of ids do not fit in one request address
+        found += supabase.table('email_contacts').select('*').in_('id', ids[i:i + 200]).execute().data or []
+    return found
 
 
 def resolve_audience(account_id: str, segment_id: str | None, audience_tag: str | None) -> list:
@@ -102,7 +89,8 @@ def resolve_audience(account_id: str, segment_id: str | None, audience_tag: str 
             return []
         return resolve_segment_rules(account_id, segment.get('rules') or {})
 
-    query = supabase.table('email_contacts').select('*').eq('account_id', account_id)
-    if audience_tag:
-        query = query.contains('tags', [audience_tag])
-    return query.execute().data or []
+    def query():
+        q = supabase.table('email_contacts').select('*').eq('account_id', account_id)
+        return q.contains('tags', [audience_tag]) if audience_tag else q
+
+    return all_rows(query)

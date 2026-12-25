@@ -34,6 +34,7 @@ Endpoints:
   GET  /webhook                     — Meta's one-time verification handshake
   POST /webhook                     — inbound messages: opt-out keywords, trigger matching, status updates
 """
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -44,11 +45,12 @@ from fastapi import APIRouter, HTTPException, Depends, Body, Request, Header
 from fastapi.responses import PlainTextResponse
 
 from raptor.utility.raptor_auth import get_current_user, supabase, pro_required, _billing_user_id
+from raptor.utility.paging import all_rows
 from . import key_vault
 from . import flow_engine
 from .providers import get_provider
 from .warmup import todays_allowed_volume
-from .security import verify_meta_webhook, META_WEBHOOK_VERIFY_TOKEN
+from .security import signature_matches, META_APP_SECRET, META_WEBHOOK_VERIFY_TOKEN
 
 router = APIRouter()
 
@@ -78,12 +80,103 @@ def create_account(payload: dict = Body(...), user_id: str = Depends(get_current
         'encrypted_access_token': key_vault.encrypt_key(payload['access_token'].strip()),
         'catalog_id': (payload.get('catalog_id') or '').strip() or None,
     }
+    app_secret = str(payload.get('app_secret') or '').strip()
+    if app_secret:
+        row['encrypted_app_secret'] = key_vault.encrypt_key(app_secret)
     resp = supabase.table('whatsapp_accounts').insert(row).execute()
     if not resp.data:
         raise HTTPException(status_code=500, detail="Could not save this account.")
     account = resp.data[0]
     account.pop('encrypted_access_token', None)
+    account.pop('encrypted_app_secret', None)
     return account
+
+
+def _own_account(account_id: str, user_id: str) -> dict:
+    found = supabase.table('whatsapp_accounts').select('*').eq('id', account_id).limit(1).execute().data
+    if not found:
+        raise HTTPException(status_code=404, detail="WhatsApp account not found.")
+    if found[0]['owner_id'] != user_id:
+        raise HTTPException(status_code=403, detail="You don't own this WhatsApp account.")
+    return found[0]
+
+
+@router.post("/accounts/{account_id}/app-secret", dependencies=[Depends(pro_required)])
+def save_app_secret(account_id: str, payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """The App Secret of the Meta app the customer made for this number. Without it their replies and STOP messages cannot be checked."""
+    _own_account(account_id, user_id)
+    secret = str(payload.get('app_secret') or '').strip()
+    if len(secret) < 16:
+        raise HTTPException(status_code=400, detail="Paste the App Secret from your Meta app (App settings, Basic).")
+    try:
+        supabase.table('whatsapp_accounts').update({'encrypted_app_secret': key_vault.encrypt_key(secret)}).eq('id', account_id).execute()
+    except Exception:
+        raise HTTPException(status_code=503, detail="The database is not updated for this yet.")
+    return {'saved': True}
+
+
+@router.get("/webhook-info", dependencies=[Depends(pro_required)])
+def webhook_info():
+    return {'path': '/webhook', 'verify_token': META_WEBHOOK_VERIFY_TOKEN or ''}
+
+
+def _wa_phone(raw, country_code: str = '91') -> str | None:
+    """A phone number as WhatsApp wants it (digits with the country code). The same rule as crm_wa_phone in the database."""
+    text = str(raw or '').strip()
+    digits = re.sub(r'\D', '', text)
+    if not digits:
+        return None
+    cc = re.sub(r'\D', '', str(country_code or '')) or '91'
+    if text.startswith('+'):
+        pass
+    elif digits.startswith('00'):
+        digits = digits[2:]
+    elif len(digits) == 10:
+        digits = cc + digits
+    elif digits.startswith('0') and len(digits) == 11:
+        digits = cc + digits[1:]
+    return digits if 8 <= len(digits) <= 15 else None
+
+
+@router.post("/accounts/{account_id}/contacts", dependencies=[Depends(pro_required)])
+def add_contacts(account_id: str, payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """Puts people into this number's WhatsApp list, which is what broadcasts and sequences send to. The web app reads them from the CRM with
+    the person's own sign-in. Body: {"consent": true, "country_code": "91", "contacts": [{phone, first_name, last_name, tags, crm_contact_id}]}"""
+    _own_account(account_id, user_id)
+    if payload.get('consent') is not True:
+        raise HTTPException(status_code=400, detail="Confirm that these people agreed to receive WhatsApp messages from you.")
+    people = payload.get('contacts')
+    if not isinstance(people, list) or len(people) > 5000:
+        raise HTTPException(status_code=400, detail="Send between 1 and 5,000 contacts at a time.")
+    people = [x for x in people if isinstance(x, dict)]
+    # A link to a CRM contact is only kept when that contact belongs to the caller's own company.
+    asked = [str(x['crm_contact_id']) for x in people if x.get('crm_contact_id')]
+    mine = set()
+    if asked:
+        owners = {user_id, _billing_user_id(user_id)}
+        for i in range(0, len(asked), 200):
+            rows = supabase.table('contacts').select('id, owner_id').in_('id', asked[i:i + 200]).execute().data or []
+            mine.update(r['id'] for r in rows if r.get('owner_id') in owners)
+    there = {re.sub(r'\D', '', str(r['phone'])) for r in all_rows(lambda: supabase.table('whatsapp_contacts').select('phone').eq('account_id', account_id))}
+    new, already, unusable = [], 0, 0
+    for person in people:
+        phone = _wa_phone(person.get('phone'), payload.get('country_code'))
+        if not phone:
+            unusable += 1
+            continue
+        if phone in there:
+            already += 1
+            continue
+        there.add(phone)
+        link = str(person.get('crm_contact_id') or '')
+        new.append({'account_id': account_id, 'phone': phone,
+                    'first_name': str(person.get('first_name') or '').strip()[:200] or None,
+                    'last_name': str(person.get('last_name') or '').strip()[:200] or None,
+                    'tags': [str(t).strip()[:40] for t in (person.get('tags') or []) if str(t).strip()][:20],
+                    'crm_contact_id': link if link in mine else None})
+    for i in range(0, len(new), 500):
+        supabase.table('whatsapp_contacts').insert(new[i:i + 500]).execute()
+    return {'added': len(new), 'already_there': already, 'without_usable_phone': unusable, 'total': len(there)}
 
 
 def _within_business_hours(account: dict) -> bool:
@@ -227,6 +320,25 @@ def _log_interaction(crm_contact_id: str | None, direction: str, content: str) -
 # Broadcasts
 # ---------------------------------------------------------------------------
 
+NO_WA_RECIPIENTS = ("Nobody is in this broadcast's audience, so nothing was sent. Add contacts to this WhatsApp number's list (the button "
+                    "\"Add my CRM contacts\"), or check the audience tag.")
+
+
+def _ensure_broadcast_audience(broadcast: dict) -> bool:
+    """The list of people a broadcast goes to, written the first time it is sent. False when there is nobody."""
+    if supabase.table('whatsapp_broadcast_recipients').select('id').eq('broadcast_id', broadcast['id']).limit(1).execute().data:
+        return True
+
+    def query():
+        q = supabase.table('whatsapp_contacts').select('id').eq('account_id', broadcast['account_id'])
+        return q.contains('tags', [broadcast['audience_tag']]) if broadcast.get('audience_tag') else q
+
+    rows = [{'broadcast_id': broadcast['id'], 'contact_id': r['id'], 'status': 'pending'} for r in all_rows(query)]
+    for i in range(0, len(rows), 500):
+        supabase.table('whatsapp_broadcast_recipients').insert(rows[i:i + 500]).execute()
+    return bool(rows)
+
+
 def _send_broadcast_batch(broadcast_id: str) -> dict:
     if not _try_acquire_lock('whatsapp_broadcasts', broadcast_id):
         return {'skipped': 'locked_by_another_run'}
@@ -238,7 +350,7 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
 
         if broadcast['status'] == 'done':
             return {'skipped': 'already_done'}
-        if not _within_business_hours(account):
+        if not _within_local_hours(account, datetime.now(timezone.utc)):
             return {'skipped': 'outside_business_hours'}
 
         allowed_today = todays_allowed_volume(account)
@@ -247,12 +359,13 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
         if remaining <= 0:
             return {'skipped': 'daily_cap_reached'}
 
-        suppressed = {r['phone'] for r in supabase.table('whatsapp_suppressions').select('phone').eq('account_id', account['id']).execute().data}
+        if not _ensure_broadcast_audience(broadcast):
+            return {'skipped': 'no_recipients', 'detail': NO_WA_RECIPIENTS}
+
+        suppressed = {r['phone'] for r in all_rows(lambda: supabase.table('whatsapp_suppressions').select('phone').eq('account_id', account['id']))}
 
         take = min(BATCH_SIZE, remaining)
         query = supabase.table('whatsapp_broadcast_recipients').select('*, whatsapp_contacts(*)').eq('broadcast_id', broadcast_id).eq('status', 'pending')
-        if broadcast.get('audience_tag'):
-            query = query.contains('whatsapp_contacts.tags', [broadcast['audience_tag']])
         recipients = query.limit(take).execute().data
 
         if not recipients:
@@ -295,7 +408,10 @@ def trigger_broadcast(broadcast_id: str, user_id: str = Depends(get_current_user
         raise HTTPException(status_code=404, detail="Broadcast not found.")
     if broadcast['whatsapp_accounts']['owner_id'] != user_id:
         raise HTTPException(status_code=403, detail="You don't own this broadcast's account.")
-    return _send_broadcast_batch(broadcast_id)
+    out = _send_broadcast_batch(broadcast_id)
+    if out.get('skipped') == 'no_recipients':
+        raise HTTPException(status_code=400, detail=out['detail'])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -456,64 +572,96 @@ def enroll_contacts(sequence_id: str, payload: dict = Body(...), user_id: str = 
     if sequence['whatsapp_accounts']['owner_id'] != user_id:
         raise HTTPException(status_code=403, detail="You don't own this sequence's account.")
 
-    contact_ids = payload.get('contact_ids') or []
-    rows = [{'sequence_id': sequence_id, 'contact_id': cid, 'current_step': 0, 'next_send_at': datetime.now(timezone.utc).isoformat(), 'status': 'active'} for cid in contact_ids]
-    if rows:
-        supabase.table('whatsapp_sequence_enrollments').upsert(rows, on_conflict='sequence_id,contact_id').execute()
-    return {'enrolled': len(rows)}
-
-
-def _advance_due_enrollments() -> dict:
+    wanted = [str(c) for c in (payload.get('contact_ids') or [])][:5000]
+    own = {r['id'] for r in all_rows(lambda: supabase.table('whatsapp_contacts').select('id').eq('account_id', sequence['account_id']))}
+    already = {r['contact_id'] for r in all_rows(lambda: supabase.table('whatsapp_sequence_enrollments').select('id, contact_id').eq('sequence_id', sequence_id))}
     now_iso = datetime.now(timezone.utc).isoformat()
+    rows = [{'sequence_id': sequence_id, 'contact_id': cid, 'current_step': 0, 'next_send_at': now_iso, 'status': 'active'}
+            for cid in dict.fromkeys(wanted) if cid in own and cid not in already]         # somebody else's contact is never enrolled
+    for i in range(0, len(rows), 500):
+        supabase.table('whatsapp_sequence_enrollments').insert(rows[i:i + 500]).execute()
+    return {'enrolled': len(rows), 'already_enrolled': len(already & set(wanted))}
+
+
+SEQUENCE_LOOK_AT = 200       # due rows looked at in one run, oldest first, so one customer's waiting rows do not hide the others
+SEQUENCE_RETRY_HOURS = 6
+
+
+def _advance_due_enrollments(now: datetime = None) -> dict:
+    now = now or datetime.now(timezone.utc)
     due = (
         supabase.table('whatsapp_sequence_enrollments')
         .select('*, whatsapp_sequences(*, whatsapp_accounts(*)), whatsapp_contacts(*)')
         .eq('status', 'active')
-        .lte('next_send_at', now_iso)
-        .limit(BATCH_SIZE)
+        .lte('next_send_at', now.isoformat())
+        .order('next_send_at')
+        .limit(SEQUENCE_LOOK_AT)
         .execute()
         .data
-    )
+    ) or []
     processed, sent, failed, suppressed_count = 0, 0, 0, 0
+    sent_now: dict = {}
+
+    def change(enrollment_id, values):
+        supabase.table('whatsapp_sequence_enrollments').update(values).eq('id', enrollment_id).execute()
 
     for enrollment in due:
         sequence = enrollment['whatsapp_sequences']
         account = sequence['whatsapp_accounts']
         contact = enrollment['whatsapp_contacts']
+        if (sequence.get('status') or 'active') != 'active' or not _within_local_hours(account, now):
+            continue
+        mine = sent_now.get(account['id'], 0)
+        if mine >= BATCH_SIZE or todays_allowed_volume(account) - _already_sent_today(account['id']) <= 0:
+            continue
         processed += 1
 
-        is_suppressed = supabase.table('whatsapp_suppressions').select('id').eq('account_id', account['id']).eq('phone', contact['phone']).limit(1).execute().data
-        if is_suppressed:
-            supabase.table('whatsapp_sequence_enrollments').update({'status': 'stopped'}).eq('id', enrollment['id']).execute()
+        if supabase.table('whatsapp_suppressions').select('id').eq('account_id', account['id']).eq('phone', contact['phone']).limit(1).execute().data:
+            change(enrollment['id'], {'status': 'stopped'})
             suppressed_count += 1
             continue
 
         steps = supabase.table('whatsapp_sequence_steps').select('*').eq('sequence_id', sequence['id']).order('step_order').execute().data
         step_index = enrollment['current_step']
         if step_index >= len(steps):
-            supabase.table('whatsapp_sequence_enrollments').update({'status': 'completed'}).eq('id', enrollment['id']).execute()
+            change(enrollment['id'], {'status': 'completed'})
+            continue
+        step = steps[step_index]
+
+        # The step is taken BEFORE it is sent: if the program dies in between, this message is skipped rather than sent twice.
+        following = step_index + 1
+        claim = {'current_step': following}
+        if following < len(steps):
+            claim['next_send_at'] = (now + timedelta(hours=steps[following]['delay_hours'])).isoformat()
+        else:
+            claim['status'] = 'completed'
+        taken = (supabase.table('whatsapp_sequence_enrollments').update(claim)
+                 .eq('id', enrollment['id']).eq('current_step', step_index).eq('status', 'active').execute().data)
+        if not taken:
             continue
 
-        step = steps[step_index]
         try:
             provider = _decrypted_provider(account)
             message_id = provider.send_template(contact['phone'], step['template_name'], step.get('template_language', 'en_US'), [])
-            preview = f"[Sequence: {sequence['name']}] step {step_index + 1}"
-            conversation_id = _touch_conversation(account['id'], contact['phone'], 'outbound', preview, contact.get('crm_contact_id'))
-            supabase.table('whatsapp_events').insert({'account_id': account['id'], 'contact_phone': contact['phone'], 'direction': 'outbound', 'event_type': 'sent', 'provider_message_id': message_id, 'conversation_id': conversation_id}).execute()
-            _log_interaction(contact.get('crm_contact_id'), 'outbound', f"[Sequence: {sequence['name']}, step {step_index + 1}] template '{step['template_name']}'")
-            sent += 1
-
-            next_step_index = step_index + 1
-            if next_step_index < len(steps):
-                delay_hours = steps[next_step_index]['delay_hours']
-                next_send_at = (datetime.now(timezone.utc) + timedelta(hours=delay_hours)).isoformat()
-                supabase.table('whatsapp_sequence_enrollments').update({'current_step': next_step_index, 'next_send_at': next_send_at}).eq('id', enrollment['id']).execute()
-            else:
-                supabase.table('whatsapp_sequence_enrollments').update({'current_step': next_step_index, 'status': 'completed'}).eq('id', enrollment['id']).execute()
         except Exception as err:
             failed += 1
             print(f"Sequence step failed for {contact['phone']}: {err}")
+            response = getattr(err, 'response', None)
+            refused = response is not None and 400 <= response.status_code < 500 and response.status_code != 429
+            if refused:                 # Meta will not take this one, so trying again only hurts the number
+                change(enrollment['id'], {'current_step': step_index, 'status': 'stopped'})
+            else:
+                change(enrollment['id'], {'current_step': step_index, 'status': 'active',
+                                          'next_send_at': (now + timedelta(hours=SEQUENCE_RETRY_HOURS)).isoformat()})
+            continue
+        sent += 1
+        sent_now[account['id']] = mine + 1
+        try:
+            conversation_id = _touch_conversation(account['id'], contact['phone'], 'outbound', f"[Sequence: {sequence['name']}] step {following}", contact.get('crm_contact_id'))
+            supabase.table('whatsapp_events').insert({'account_id': account['id'], 'contact_phone': contact['phone'], 'direction': 'outbound', 'event_type': 'sent', 'provider_message_id': message_id, 'conversation_id': conversation_id}).execute()
+            _log_interaction(contact.get('crm_contact_id'), 'outbound', f"[Sequence: {sequence['name']}, step {following}] template '{step['template_name']}'")
+        except Exception as err:
+            print(f"Sequence message was sent but logging it failed for {contact['phone']}: {err}")
 
     return {'processed': processed, 'sent': sent, 'failed': failed, 'suppressed': suppressed_count}
 
@@ -683,158 +831,186 @@ def verify_webhook(request: Request):
     raise HTTPException(status_code=403, detail="Verification failed.")
 
 
+def _app_secret(account: dict):
+    sealed = account.get('encrypted_app_secret')
+    if not sealed:
+        return None
+    try:
+        return key_vault.decrypt_key(sealed)
+    except HTTPException:
+        return None
+
+
+def _is_stop(text: str) -> bool:
+    return ' '.join(re.sub(r'[^a-z ]', ' ', (text or '').lower()).split()) in OPT_OUT_KEYWORDS
+
+
+def _record_stop(account_id: str, phone: str) -> None:
+    if not supabase.table('whatsapp_suppressions').select('id').eq('account_id', account_id).eq('phone', phone).limit(1).execute().data:
+        supabase.table('whatsapp_suppressions').insert({'account_id': account_id, 'phone': phone, 'reason': 'opted_out'}).execute()
+
+
 @router.post("/webhook")
 async def inbound_webhook(request: Request, x_hub_signature_256: str = Header(None)):
     body = await request.body()
-    verify_meta_webhook(body, x_hub_signature_256)
-    payload = await request.json()
+    try:
+        payload = json.loads(body)       # read only to find which account's secret to check it with; nothing is done before the check
+        changes = [c for e in payload.get('entry', []) for c in e.get('changes', [])]
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(status_code=400, detail="Not a webhook message.")
+    by_server = signature_matches(body, x_hub_signature_256, META_APP_SECRET)
+    verified, any_verified = [], by_server
+    for change in changes:
+        value = change.get('value', {})
+        phone_number_id = value.get('metadata', {}).get('phone_number_id')
+        rows = (supabase.table('whatsapp_accounts').select('*').eq('phone_number_id', phone_number_id).execute().data or []) if phone_number_id else []
+        for row in rows:
+            own = _app_secret(row)
+            if signature_matches(body, x_hub_signature_256, own) if own else by_server:
+                verified.append((value, row['id']))
+                any_verified = True
+                break
+    if not any_verified:
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
 
-    for entry in payload.get('entry', []):
-        for change in entry.get('changes', []):
-            value = change.get('value', {})
-            phone_number_id = value.get('metadata', {}).get('phone_number_id')
-            account = supabase.table('whatsapp_accounts').select('id').eq('phone_number_id', phone_number_id).single().execute().data if phone_number_id else None
-            if not account:
-                continue
-            account_id = account['id']
+    for value, account_id in verified:
 
-            for message in value.get('messages', []):
-                from_phone = message.get('from')
-                msg_type = message.get('type')
+        for message in value.get('messages', []):
+            from_phone = message.get('from')
+            msg_type = message.get('type')
 
-                # Phase 3: a tapped button/list option arrives as an
-                # "interactive" message, not "text" — its id is what
-                # trigger keywords should match against, while its title
-                # is what we show/log as human-readable text.
-                if msg_type == 'interactive':
-                    interactive = message.get('interactive', {})
-                    if interactive.get('type') == 'button_reply':
-                        reply = interactive['button_reply']
-                    else:
-                        reply = interactive.get('list_reply', {})
-                    text_body = reply.get('title', '')
-                    match_key = (reply.get('id') or '').strip().lower()
+            # Phase 3: a tapped button/list option arrives as an
+            # "interactive" message, not "text" — its id is what
+            # trigger keywords should match against, while its title
+            # is what we show/log as human-readable text.
+            if msg_type == 'interactive':
+                interactive = message.get('interactive', {})
+                if interactive.get('type') == 'button_reply':
+                    reply = interactive['button_reply']
                 else:
-                    text_body = (message.get('text', {}) or {}).get('body', '')
-                    match_key = text_body.strip().lower()
+                    reply = interactive.get('list_reply', {})
+                text_body = reply.get('title', '')
+                match_key = (reply.get('id') or '').strip().lower()
+            else:
+                text_body = (message.get('text', {}) or {}).get('body', '')
+                match_key = text_body.strip().lower()
 
-                crm_contact_id = _crm_contact_id_for(account_id, from_phone)
+            if _is_stop(match_key):                  # first: nothing that fails afterwards may lose an opt-out
+                _record_stop(account_id, from_phone)
 
-                conversation_id = _touch_conversation(account_id, from_phone, 'inbound', text_body, crm_contact_id)
-                supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'received', 'body_text': text_body, 'conversation_id': conversation_id}).execute()
-                _log_interaction(crm_contact_id, 'inbound', text_body)
+            crm_contact_id = _crm_contact_id_for(account_id, from_phone)
 
-                if match_key in OPT_OUT_KEYWORDS:
-                    supabase.table('whatsapp_suppressions').upsert(
-                        {'account_id': account_id, 'phone': from_phone, 'reason': 'opted_out'},
-                        on_conflict='account_id,phone',
-                    ).execute()
-                    supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'opted_out', 'conversation_id': conversation_id}).execute()
-                    supabase.table('whatsapp_conversations').update({'status': 'resolved'}).eq('id', conversation_id).execute()
-                    continue
+            conversation_id = _touch_conversation(account_id, from_phone, 'inbound', text_body, crm_contact_id)
+            supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'received', 'body_text': text_body, 'conversation_id': conversation_id}).execute()
+            _log_interaction(crm_contact_id, 'inbound', text_body)
 
-                account_row = supabase.table('whatsapp_accounts').select('*').eq('id', account_id).single().execute().data
+            if _is_stop(match_key):
+                supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'opted_out', 'conversation_id': conversation_id}).execute()
+                supabase.table('whatsapp_conversations').update({'status': 'resolved'}).eq('id', conversation_id).execute()
+                continue
 
-                # Phase 4: an active flow session takes priority over
-                # everything else — the contact is mid-conversation with a
-                # bot flow and this message is their answer to it.
-                active_session = flow_engine.get_active_session(supabase, account_id, from_phone)
-                if active_session:
+            account_row = supabase.table('whatsapp_accounts').select('*').eq('id', account_id).single().execute().data
+
+            # Phase 4: an active flow session takes priority over
+            # everything else — the contact is mid-conversation with a
+            # bot flow and this message is their answer to it.
+            active_session = flow_engine.get_active_session(supabase, account_id, from_phone)
+            if active_session:
+                try:
+                    decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
+                    provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
+                    flow_engine.advance_flow_session(
+                        supabase, provider, account_row, from_phone, active_session,
+                        match_key, text_body, crm_contact_id, conversation_id,
+                        touch_conversation_fn=_touch_conversation,
+                        log_interaction_fn=_log_interaction,
+                    )
+                except Exception as err:
+                    print(f"Flow session advance failed for {from_phone}: {err}")
+                continue
+
+            # No active session — does this message START a flow?
+            # Flows are checked before plain keyword triggers; if a
+            # message could match both, the flow wins.
+            matched_flow = flow_engine.find_flow_for_keyword(supabase, account_id, match_key)
+            if matched_flow:
+                start_node_id = flow_engine.get_flow_start_node_id(matched_flow['definition'])
+                if start_node_id:
                     try:
                         decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
                         provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
-                        flow_engine.advance_flow_session(
-                            supabase, provider, account_row, from_phone, active_session,
-                            match_key, text_body, crm_contact_id, conversation_id,
+                        flow_engine.run_flow(
+                            supabase, provider, account_row, from_phone, matched_flow, start_node_id,
+                            {}, crm_contact_id, conversation_id, text_body,
                             touch_conversation_fn=_touch_conversation,
                             log_interaction_fn=_log_interaction,
                         )
                     except Exception as err:
-                        print(f"Flow session advance failed for {from_phone}: {err}")
+                        print(f"Flow start failed for {from_phone}: {err}")
                     continue
 
-                # No active session — does this message START a flow?
-                # Flows are checked before plain keyword triggers; if a
-                # message could match both, the flow wins.
-                matched_flow = flow_engine.find_flow_for_keyword(supabase, account_id, match_key)
-                if matched_flow:
-                    start_node_id = flow_engine.get_flow_start_node_id(matched_flow['definition'])
-                    if start_node_id:
-                        try:
-                            decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
-                            provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
-                            flow_engine.run_flow(
-                                supabase, provider, account_row, from_phone, matched_flow, start_node_id,
-                                {}, crm_contact_id, conversation_id, text_body,
-                                touch_conversation_fn=_touch_conversation,
-                                log_interaction_fn=_log_interaction,
-                            )
-                        except Exception as err:
-                            print(f"Flow start failed for {from_phone}: {err}")
-                        continue
+            triggers = supabase.table('whatsapp_triggers').select('*').eq('account_id', account_id).eq('is_active', True).execute().data or []
+            for trig in triggers:
+                keyword = trig['keyword'].strip().lower()
+                matched = match_key == keyword if trig.get('match_type') == 'exact' else keyword in match_key
+                if matched:
+                    try:
+                        provider = _decrypted_provider(account_row)
+                        reply_kind = trig.get('reply_kind', 'text')
+                        payload = trig.get('reply_payload') or {}
 
-                triggers = supabase.table('whatsapp_triggers').select('*').eq('account_id', account_id).eq('is_active', True).execute().data or []
-                for trig in triggers:
-                    keyword = trig['keyword'].strip().lower()
-                    matched = match_key == keyword if trig.get('match_type') == 'exact' else keyword in match_key
-                    if matched:
-                        try:
-                            provider = _decrypted_provider(account_row)
-                            reply_kind = trig.get('reply_kind', 'text')
-                            payload = trig.get('reply_payload') or {}
+                        if reply_kind == 'buttons':
+                            message_id = provider.send_interactive_buttons(from_phone, payload.get('body', ''), payload.get('buttons', []))
+                            sent_preview = payload.get('body', '')
+                        elif reply_kind == 'list':
+                            message_id = provider.send_interactive_list(from_phone, payload.get('body', ''), payload.get('button_label', 'View options'), payload.get('rows', []))
+                            sent_preview = payload.get('body', '')
+                        elif reply_kind == 'catalog':
+                            message_id = provider.send_catalog_message(from_phone, payload.get('body', ''), payload.get('thumbnail_product_retailer_id'))
+                            sent_preview = payload.get('body', '')
+                        elif reply_kind == 'product':
+                            if not account_row.get('catalog_id'):
+                                print(f"Skipped product trigger for {from_phone}: account has no catalog_id set.")
+                                break
+                            message_id = provider.send_single_product(from_phone, account_row['catalog_id'], payload.get('product_retailer_id', ''))
+                            sent_preview = f"[Product: {payload.get('product_retailer_id', '')}]"
+                        elif reply_kind == 'product_list':
+                            if not account_row.get('catalog_id'):
+                                print(f"Skipped product_list trigger for {from_phone}: account has no catalog_id set.")
+                                break
+                            message_id = provider.send_product_list(from_phone, account_row['catalog_id'], payload.get('body', ''), payload.get('sections', []))
+                            sent_preview = payload.get('body', '')
+                        else:
+                            message_id = provider.send_text(from_phone, trig['reply_text'])
+                            sent_preview = trig['reply_text']
 
-                            if reply_kind == 'buttons':
-                                message_id = provider.send_interactive_buttons(from_phone, payload.get('body', ''), payload.get('buttons', []))
-                                sent_preview = payload.get('body', '')
-                            elif reply_kind == 'list':
-                                message_id = provider.send_interactive_list(from_phone, payload.get('body', ''), payload.get('button_label', 'View options'), payload.get('rows', []))
-                                sent_preview = payload.get('body', '')
-                            elif reply_kind == 'catalog':
-                                message_id = provider.send_catalog_message(from_phone, payload.get('body', ''), payload.get('thumbnail_product_retailer_id'))
-                                sent_preview = payload.get('body', '')
-                            elif reply_kind == 'product':
-                                if not account_row.get('catalog_id'):
-                                    print(f"Skipped product trigger for {from_phone}: account has no catalog_id set.")
-                                    break
-                                message_id = provider.send_single_product(from_phone, account_row['catalog_id'], payload.get('product_retailer_id', ''))
-                                sent_preview = f"[Product: {payload.get('product_retailer_id', '')}]"
-                            elif reply_kind == 'product_list':
-                                if not account_row.get('catalog_id'):
-                                    print(f"Skipped product_list trigger for {from_phone}: account has no catalog_id set.")
-                                    break
-                                message_id = provider.send_product_list(from_phone, account_row['catalog_id'], payload.get('body', ''), payload.get('sections', []))
-                                sent_preview = payload.get('body', '')
-                            else:
-                                message_id = provider.send_text(from_phone, trig['reply_text'])
-                                sent_preview = trig['reply_text']
+                        # No agent_id here -> _touch_conversation flips 'waiting' back to
+                        # 'bot' since this was handled automatically, not by a human.
+                        _touch_conversation(account_id, from_phone, 'outbound', sent_preview, crm_contact_id)
+                        supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'outbound', 'event_type': 'sent', 'provider_message_id': message_id, 'body_text': sent_preview, 'conversation_id': conversation_id}).execute()
+                        _log_interaction(crm_contact_id, 'outbound', sent_preview)
+                    except Exception as err:
+                        print(f"Trigger auto-reply failed for {from_phone}: {err}")
+                    break  # first matching trigger wins, not a cascade of replies
 
-                            # No agent_id here -> _touch_conversation flips 'waiting' back to
-                            # 'bot' since this was handled automatically, not by a human.
-                            _touch_conversation(account_id, from_phone, 'outbound', sent_preview, crm_contact_id)
-                            supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'outbound', 'event_type': 'sent', 'provider_message_id': message_id, 'body_text': sent_preview, 'conversation_id': conversation_id}).execute()
-                            _log_interaction(crm_contact_id, 'outbound', sent_preview)
-                        except Exception as err:
-                            print(f"Trigger auto-reply failed for {from_phone}: {err}")
-                        break  # first matching trigger wins, not a cascade of replies
-
-            for status_update in value.get('statuses', []):
-                recipient_phone = status_update.get('recipient_id', '')
-                existing_conv = (
-                    supabase.table('whatsapp_conversations')
-                    .select('id')
-                    .eq('account_id', account_id)
-                    .eq('contact_phone', recipient_phone)
-                    .limit(1)
-                    .execute()
-                    .data
-                )
-                supabase.table('whatsapp_events').insert({
-                    'account_id': account_id,
-                    'contact_phone': recipient_phone,
-                    'direction': 'outbound',
-                    'event_type': status_update.get('status', 'unknown'),
-                    'provider_message_id': status_update.get('id'),
-                    'conversation_id': existing_conv[0]['id'] if existing_conv else None,
-                }).execute()
+        for status_update in value.get('statuses', []):
+            recipient_phone = status_update.get('recipient_id', '')
+            existing_conv = (
+                supabase.table('whatsapp_conversations')
+                .select('id')
+                .eq('account_id', account_id)
+                .eq('contact_phone', recipient_phone)
+                .limit(1)
+                .execute()
+                .data
+            )
+            supabase.table('whatsapp_events').insert({
+                'account_id': account_id,
+                'contact_phone': recipient_phone,
+                'direction': 'outbound',
+                'event_type': status_update.get('status', 'unknown'),
+                'provider_message_id': status_update.get('id'),
+                'conversation_id': existing_conv[0]['id'] if existing_conv else None,
+            }).execute()
 
     return {'ok': True}

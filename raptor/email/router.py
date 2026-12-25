@@ -49,6 +49,7 @@ from fastapi import APIRouter, HTTPException, Depends, Body, Request, Header
 from fastapi.responses import HTMLResponse, Response, RedirectResponse
 
 from raptor.utility.raptor_auth import get_current_user, supabase, pro_required, require_pro
+from raptor.utility.paging import all_rows
 from . import key_vault
 from . import providers
 from . import tracking
@@ -433,7 +434,7 @@ def _ensure_recipients_populated(campaign: dict) -> None:
 
     contacts = segments.resolve_audience(campaign['account_id'], campaign.get('segment_id'), campaign.get('audience_tag'))
     if not contacts:
-        return  # legitimately empty audience — the no_pending_recipients path below correctly marks this 'done'
+        return  # nobody to send to: _send_one_batch says so and leaves the campaign open
 
     # Handles both the plain case (no variants -> flat 'pending' rows)
     # and A/B tests (splits into a test group per variant + a held-back
@@ -450,6 +451,11 @@ def _ensure_recipients_populated(campaign: dict) -> None:
         supabase.table('email_campaigns').update({
             'ab_test_started_at': datetime.now(timezone.utc).isoformat(),
         }).eq('id', campaign['id']).execute()
+
+
+_EMAIL_SHAPE = re.compile(r'^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$')
+NO_RECIPIENTS = ("Nobody is in this campaign's audience, so nothing was sent. Add contacts to this mailbox's email list (the button "
+                 "\"Add my CRM contacts\"), or check the audience tag.")
 
 
 def _send_one_batch(campaign_id: str) -> dict:
@@ -494,10 +500,7 @@ def _send_one_batch(campaign_id: str) -> dict:
 
         _ensure_recipients_populated(campaign)
 
-        suppressed = {
-            row['email'] for row in
-            supabase.table('email_suppressions').select('email').eq('account_id', account['id']).execute().data
-        }
+        suppressed = {row['email'] for row in all_rows(lambda: supabase.table('email_suppressions').select('email').eq('account_id', account['id']))}
 
         take = min(BATCH_SIZE, remaining)
         # No tag/segment filter needed here anymore — _ensure_recipients_populated
@@ -514,6 +517,8 @@ def _send_one_batch(campaign_id: str) -> dict:
         )
 
         if not recipients:
+            if not supabase.table('email_campaign_recipients').select('id').eq('campaign_id', campaign_id).limit(1).execute().data:
+                return {'skipped': 'no_recipients', 'detail': NO_RECIPIENTS}
             supabase.table('email_campaigns').update({'status': 'done'}).eq('id', campaign_id).execute()
             return {'skipped': 'no_pending_recipients', 'campaign_marked_done': True}
 
@@ -576,6 +581,38 @@ def _send_one_batch(campaign_id: str) -> dict:
         _release_lock(campaign_id)
 
 
+@router.post("/accounts/{account_id}/contacts", dependencies=[Depends(pro_required)])
+def add_contacts(account_id: str, payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """Puts people into this mailbox's email list, which is what campaigns send to. The web app reads them from the CRM with the person's own
+    sign-in and posts them here, so the server never reads anybody's CRM itself. Body: {"contacts": [{email, first_name, last_name, company, tags}]}"""
+    account = supabase.table('email_accounts').select('owner_id').eq('id', account_id).limit(1).execute().data
+    if not account:
+        raise HTTPException(status_code=404, detail="Sending account not found.")
+    if account[0]['owner_id'] != user_id:
+        raise HTTPException(status_code=403, detail="You don't own this sending account.")
+    people = payload.get('contacts')
+    if not isinstance(people, list) or len(people) > 5000:
+        raise HTTPException(status_code=400, detail="Send between 1 and 5,000 contacts at a time.")
+    there = {str(r['email']).strip().lower() for r in all_rows(lambda: supabase.table('email_contacts').select('email').eq('account_id', account_id))}
+    rows, already, unusable = [], 0, 0
+    for person in people:
+        person = person if isinstance(person, dict) else {}
+        email = str(person.get('email') or '').strip().lower()
+        if not _EMAIL_SHAPE.match(email):
+            unusable += 1
+            continue
+        if email in there:
+            already += 1
+            continue
+        there.add(email)
+        text = lambda key: (str(person.get(key) or '').strip()[:200] or None)
+        tags = [str(t).strip()[:40] for t in (person.get('tags') or []) if str(t).strip()][:20]
+        rows.append({'account_id': account_id, 'email': email, 'first_name': text('first_name'), 'last_name': text('last_name'), 'company': text('company'), 'tags': tags})
+    for i in range(0, len(rows), 500):
+        supabase.table('email_contacts').insert(rows[i:i + 500]).execute()
+    return {'added': len(rows), 'already_there': already, 'without_usable_email': unusable, 'total': len(there)}
+
+
 @router.post("/campaigns/{campaign_id}/send", dependencies=[Depends(pro_required)])
 def trigger_send(campaign_id: str, user_id: str = Depends(get_current_user)):
     campaign = supabase.table('email_campaigns').select('*, email_accounts(owner_id)').eq('id', campaign_id).single().execute().data
@@ -584,7 +621,7 @@ def trigger_send(campaign_id: str, user_id: str = Depends(get_current_user)):
     if campaign['email_accounts']['owner_id'] != user_id:
         raise HTTPException(status_code=403, detail="You don't own this campaign's sending account.")
     out = _send_one_batch(campaign_id)
-    if out.get('skipped') == 'attachments_not_allowed':
+    if out.get('skipped') in ('attachments_not_allowed', 'no_recipients'):
         raise HTTPException(status_code=400, detail=out['detail'])
     return out
 
@@ -756,7 +793,7 @@ def enroll_in_sequence(sequence_id: str, payload: dict = Body(...), user_id: str
 
     contact_ids = []
     if audience_tag:
-        matched = supabase.table('email_contacts').select('id').eq('account_id', account_id).contains('tags', [audience_tag]).execute().data or []
+        matched = all_rows(lambda: supabase.table('email_contacts').select('id').eq('account_id', account_id).contains('tags', [audience_tag]))
         contact_ids.extend(row['id'] for row in matched)
     for email in emails:
         contact_ids.append(sending.get_or_create_contact(account_id, email)['id'])

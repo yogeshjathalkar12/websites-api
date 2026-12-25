@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from raptor.utility.raptor_auth import supabase
+from raptor.utility.paging import all_rows
 from . import tracking
 from . import company_mail
 from . import providers
@@ -118,10 +119,7 @@ def process_due_followups(limit: int = 100) -> dict:
             row['recipient_id'] for row in
             supabase.table('campaign_followup_sends').select('recipient_id').eq('followup_id', followup['id']).execute().data
         }
-        suppressed_emails = {
-            row['email'] for row in
-            supabase.table('email_suppressions').select('email').eq('account_id', account['id']).execute().data
-        }
+        suppressed_emails = {row['email'] for row in all_rows(lambda: supabase.table('email_suppressions').select('email').eq('account_id', account['id']))}
 
         for recipient in eligible:
             if processed >= limit:

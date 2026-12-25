@@ -366,7 +366,7 @@ def _match_autoreply(rules: list, text: str) -> Optional[dict]:
 
 
 def ingest_inbound(db, connection: dict, secret: Optional[str], form: dict, public_api: str, record: Optional[Callable] = None,
-                   now: Optional[datetime] = None) -> dict:
+                   now: Optional[datetime] = None, quiet: bool = False) -> dict:
     """A person texted our number. Stores it, honours STOP / START, ends sequences they answered, and sends at most one keyword answer."""
     now = now or now_utc()
     org_id = connection["owner_id"]
@@ -399,6 +399,8 @@ def ingest_inbound(db, connection: dict, secret: Optional[str], form: dict, publ
         return {"ok": True, "action": "optin"}
 
     stop_enrollments(db, org_id, phone, "replied", "The person replied.", only_stop_on_reply=True)
+    if quiet:                  # the connection is paused: the text is kept and STOP is honoured, but nothing is sent back
+        return {"ok": True, "action": "stored"}
 
     settings = settings_for(db, org_id)
     if not settings["autoreply_enabled"] or is_opted_out(db, org_id, phone):

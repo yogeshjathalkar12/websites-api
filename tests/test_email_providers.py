@@ -294,6 +294,12 @@ class FakeQuery:
         self.op, self.payload = 'update', payload
         return self
 
+    start = 0
+
+    def range(self, start, end):
+        self.start = start
+        return self
+
     def __getattr__(self, name):  # eq / in_ / gte / or_ / order / limit / single ...
         return lambda *a, **k: self
 
@@ -305,7 +311,7 @@ class FakeQuery:
             return type('R', (), {'data': [row], 'count': 1})()
         if self.op == 'update':
             return type('R', (), {'data': rows or [{'id': 'x'}], 'count': 1})()
-        data = rows[0] if self.table in self.db.single_tables else rows
+        data = rows[0] if self.table in self.db.single_tables else rows[self.start:]
         return type('R', (), {'data': data, 'count': len(rows)})()
 
 
