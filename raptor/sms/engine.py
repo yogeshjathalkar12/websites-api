@@ -256,7 +256,7 @@ def log_interaction(db, org_id: str, contact_id: Optional[str], direction: str, 
     try:
         db.table("interactions").insert({"owner_id": org_id, "contact_id": contact_id, "type": "sms",
                                          "direction": "inbound" if direction == "in" else "outbound", "content": text[:2000]}).execute()
-        db.table("contacts").update({"last_interaction_at": now_utc().isoformat()}).eq("id", contact_id).execute()
+        db.table("contacts").update({"last_interaction_at": now_utc().isoformat()}).eq("id", contact_id).eq("owner_id", org_id).execute()
     except Exception as err:
         log.warning("could not log the text on contact %s: %s", contact_id, err)
 
@@ -456,7 +456,7 @@ def enroll_deals(db, *, org_id: str, sequence: dict, deal_ids: list, settings: d
         if not deal:
             out.append({"deal_id": deal_id, "result": "skipped", "reason": "Deal not found."})
             continue
-        contact = (db.table("contacts").select("*").eq("id", deal["contact_id"]).limit(1).execute().data or [None])[0] if deal.get("contact_id") else None
+        contact = (db.table("contacts").select("*").eq("id", deal["contact_id"]).eq("owner_id", org_id).limit(1).execute().data or [None])[0] if deal.get("contact_id") else None
         phone = to_e164((contact or {}).get("phone") or "", settings["country_code"])
         if not contact or not phone:
             out.append({"deal_id": deal_id, "result": "skipped", "reason": "This deal has no contact with a valid phone number."})
@@ -469,7 +469,7 @@ def enroll_deals(db, *, org_id: str, sequence: dict, deal_ids: list, settings: d
             continue
         company = ""
         if deal.get("company_id"):
-            found = db.table("companies").select("name").eq("id", deal["company_id"]).limit(1).execute().data or []
+            found = db.table("companies").select("name").eq("id", deal["company_id"]).eq("owner_id", org_id).limit(1).execute().data or []
             company = found[0]["name"] if found else ""
         db.table("sms_enrollments").insert({
             "owner_id": org_id, "sequence_id": sequence["id"], "connection_id": connection["id"], "phone": phone, "contact_id": contact["id"],

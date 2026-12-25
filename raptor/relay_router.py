@@ -108,14 +108,15 @@ def _verify_token(token: str, client_id: str) -> dict:
     return {**payload, "relay_scope": scope or str(payload.get("sub") or "")}
 
 
-# "<organization or person>|<client_id>" -> {"desktop": WebSocket|None, "mobile": WebSocket|None}
+# "<organization or person>|<person>|<client_id>" -> {"desktop": WebSocket|None, "mobile": WebSocket|None}. Keyed by the PERSON: a phone sends
+# its sign-in token, call audio and recordings to the computer it is paired with, so a teammate's computer must never be able to take that place.
 _pairs: dict = {}
 # (organization or person, person) -> the desktop connection of that person, for things addressed to one person (live phone audio)
 _desktops: dict = {}
 
 
-def _key(scope: str, client_id: str) -> str:
-    return f"{scope}|{client_id}"
+def _key(scope: str, person: str, client_id: str) -> str:
+    return f"{scope}|{person}|{client_id}"
 
 
 def _slot(key: str) -> dict:
@@ -123,9 +124,9 @@ def _slot(key: str) -> dict:
 
 
 def _only_desktop(client_id: str):
-    """The one connected desktop for a company id, or None when there is none OR more than one could be meant (a phone provider's request names only the
-    company id; sending it to the wrong company's computer would be worse than not sending it)."""
-    found = [s["desktop"] for k, s in _pairs.items() if k.split("|", 1)[-1] == client_id and s["desktop"] is not None]
+    """The one connected desktop for a company id, or None when there is none OR more than one person's could be meant (a phone provider's request names
+    only the company id; sending it to the wrong computer, a teammate's included, would be worse than not sending it)."""
+    found = [s["desktop"] for k, s in _pairs.items() if k.rsplit("|", 1)[-1] == client_id and s["desktop"] is not None]
     return found[0] if len(found) == 1 else None
 
 
@@ -162,12 +163,12 @@ async def relay(
 
     await websocket.accept()
     scope, person = who.get("relay_scope") or "", str(who.get("sub") or "")
-    key = _key(scope, client_id)
+    key = _key(scope, person, client_id)
     slot = _slot(key)
     if role == "desktop":
         _desktops[(scope, person)] = websocket
 
-    # Only one connection per role per client_id — a second connect (e.g. a
+    # Only one connection per role per person and client_id — a second connect (e.g. a
     # reconnect after a network blip) replaces the stale one rather than
     # being rejected, so the previous socket is closed out from under it.
     stale = slot[role]

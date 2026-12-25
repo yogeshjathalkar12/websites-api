@@ -128,6 +128,9 @@ def process_due_followups(limit: int = 100) -> dict:
                 continue
 
             contact = recipient['email_contacts']
+            # a row can be written straight into the database: never send to a contact that belongs to another account
+            if contact.get('account_id', account['id']) != account['id']:
+                continue
 
             condition_met = condition_check(recipient)
             if not condition_met:

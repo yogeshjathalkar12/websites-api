@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import time
 from typing import Optional
 from fastapi import HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -73,6 +74,48 @@ def get_service_client():
     return None
 
 
+SECOND_STEP_MESSAGE = "Your organization requires two-step sign-in. Sign in again and enter your authenticator code."
+_second_step_cache: dict = {}
+_SECOND_STEP_SECONDS = 60
+
+
+def _token_level(token: str):
+    """The `aal` claim of a token Supabase has ALREADY verified ('aal2' once the authenticator code was entered)."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("aal")
+    except Exception:
+        return None
+
+
+def _needs_second_step(user_id: str) -> bool:
+    """True when this person is an active member of an organization that requires two-step sign-in. The database holds this
+    rule itself (my_org_id()), but the server uses the service key, which the database does not stop."""
+    cached = _second_step_cache.get(user_id)
+    if cached and time.time() - cached[1] < _SECOND_STEP_SECONDS:
+        return cached[0]
+    service = get_service_client()
+    if not service:
+        return False
+    try:
+        rows = service.table("org_members").select("org_id,status").eq("user_id", user_id).limit(1).execute().data or []
+        needed = False
+        if rows and rows[0].get("status") == "active":
+            org = service.table("organizations").select("require_mfa").eq("id", rows[0]["org_id"]).limit(1).execute().data or []
+            needed = bool(org and org[0].get("require_mfa"))
+    except Exception as err:
+        text = str(err).lower()
+        if not any(s in text for s in ("does not exist", "could not find", "pgrst204", "pgrst205", "42p01", "42703")):
+            log.warning("two-step check failed for %s: %s", user_id, err)
+            raise HTTPException(status_code=502, detail="Could not verify your sign-in right now. Please try again.")
+        needed = False
+    if len(_second_step_cache) > 5000:
+        _second_step_cache.clear()
+    _second_step_cache[user_id] = (needed, time.time())
+    return needed
+
+
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
     """Verifies the JWT token from the frontend and returns the user ID."""
     if not supabase:
@@ -86,7 +129,10 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         res = supabase.auth.get_user(token)
         if not res or not res.user:
             raise HTTPException(status_code=401, detail="Invalid authentication credentials")
-        return res.user.id
+        user_id = res.user.id
+        if _token_level(token) != "aal2" and _needs_second_step(user_id):
+            raise HTTPException(status_code=403, detail=SECOND_STEP_MESSAGE)
+        return user_id
     except HTTPException:
         raise
     except Exception:

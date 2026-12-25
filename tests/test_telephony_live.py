@@ -204,11 +204,11 @@ def test_two_accounts_using_the_placeholder_company_id_are_never_paired(relay):
             assert json.loads(alices_phone.receive_text()) == {'type': 'call_started'}
 
 
-def test_teammates_of_one_organization_still_share_the_company_id(relay):
+def test_a_teammates_phone_never_reaches_another_persons_computer(relay):
     with relay.websocket_connect(url('desktop', 'owner:acme', 'acme_com')) as desktop:
         with relay.websocket_connect(url('mobile', 'rep:acme', 'acme_com')) as phone:
-            phone.send_text('{"type":"ping"}')
-            assert json.loads(desktop.receive_text()) == {'type': 'ping'}
+            phone.send_text('{"type":"ping","token":"theirs"}')
+            assert json.loads(phone.receive_text()) == {'type': 'error', 'detail': 'Desktop not connected.'}
         assert relay_router.desktop_of('acme', 'owner') is not None and relay_router.desktop_of('acme', 'rep') is None
 
 

@@ -120,7 +120,7 @@ def send(body: SendBody, user_id: str = Depends(get_current_user)):
     contact_id, deal_id = None, None
     if body.deal_id:
         deal = _must_exist(db.table("deals").select("*").eq("id", body.deal_id).eq("owner_id", org_id).limit(1).execute().data, "Deal")
-        contact = _must_exist(db.table("contacts").select("*").eq("id", deal.get("contact_id")).limit(1).execute().data, "Contact") if deal.get("contact_id") else {}
+        contact = _must_exist(db.table("contacts").select("*").eq("id", deal.get("contact_id")).eq("owner_id", org_id).limit(1).execute().data, "Contact") if deal.get("contact_id") else {}
         phone = engine.to_e164(contact.get("phone") or "", settings["country_code"])
         if not phone:
             raise HTTPException(status_code=422, detail="This deal has no contact with a valid phone number.")

@@ -10,6 +10,7 @@
                     No signature is documented; Smartflo can add custom headers, and (2026) AES-256-GCM encryption of webhook bodies (NOT supported here: see docs/PHONE_PROVIDERS.md)
   Not documented   whether recording_url needs the Bearer token or expires: recording_requests() tries without it first, then with it
 """
+import hashlib
 import time
 
 from raptor.telephony import common as c
@@ -79,7 +80,8 @@ class TataSmartflo(Adapter):
         if str(credentials.get('api_token') or '').strip():
             return credentials['api_token'].strip()
         email, password = need(credentials, 'email', 'password')
-        key = (self._host(settings), email)
+        # the password is part of the key: knowing somebody's Smartflo email must not hand out their signed-in token
+        key = (self._host(settings), email, hashlib.sha256(str(password).encode()).hexdigest())
         cached = _tokens.get(key)
         if cached and cached[1] > time.time() + 60:
             return cached[0]

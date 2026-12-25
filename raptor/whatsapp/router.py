@@ -414,6 +414,11 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
         sent, failed, skipped = 0, 0, 0
         for recipient in recipients:
             contact = recipient['whatsapp_contacts']
+            # a row can be written straight into the database: never send to a contact that belongs to another account
+            if contact.get('account_id', account['id']) != account['id']:
+                supabase.table('whatsapp_broadcast_recipients').update({'status': 'skipped_suppressed'}).eq('id', recipient['id']).execute()
+                skipped += 1
+                continue
             if contact['phone'] in suppressed or _wa_phone(contact['phone']) in suppressed:
                 supabase.table('whatsapp_broadcast_recipients').update({'status': 'skipped_suppressed'}).eq('id', recipient['id']).execute()
                 skipped += 1
@@ -647,6 +652,10 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
         sequence = enrollment['whatsapp_sequences']
         account = sequence['whatsapp_accounts']
         contact = enrollment['whatsapp_contacts']
+        # a row can be written straight into the database: never send to a contact that belongs to another account
+        if contact.get('account_id', account['id']) != account['id']:
+            change(enrollment['id'], {'status': 'stopped'})
+            continue
         if (sequence.get('status') or 'active') != 'active' or not _within_local_hours(account, now):
             continue
         mine = sent_now.get(account['id'], 0)

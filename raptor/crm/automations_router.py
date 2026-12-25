@@ -433,7 +433,7 @@ def _execute_action(rule: dict, target_type: str, target: dict) -> Optional[str]
             }).execute()
             supabase.table("contacts").update({
                 "last_interaction_at": _utcnow_iso(),
-            }).eq("id", contact_id).execute()
+            }).eq("id", contact_id).eq("owner_id", owner_id).execute()
         except Exception:
             logger.exception("log_note failed for automation %s / contact %s", rule["id"], contact_id)
             return None

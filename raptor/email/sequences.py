@@ -273,6 +273,10 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
             if processed >= limit:
                 break
             contact = enrollment['email_contacts']
+            # a row can be written straight into the database: never send to a contact that belongs to another account
+            if contact.get('account_id', account['id']) != account['id']:
+                supabase.table('email_sequence_enrollments').update({'status': 'stopped'}).eq('id', enrollment['id']).execute()
+                continue
 
             if contact['email'] in suppressed_emails:
                 # Suppression stops the whole sequence, not just this

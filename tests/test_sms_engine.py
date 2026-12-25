@@ -425,9 +425,9 @@ def deals_db(**extra):
                {'id': 'd3', 'owner_id': ORG, 'contact_id': None, 'title': 'No contact'},
                {'id': 'd4', 'owner_id': ORG, 'contact_id': 'k4', 'title': 'Opted out'},
                {'id': 'dx', 'owner_id': 'other-org', 'contact_id': 'k1', 'title': 'Theirs'}],
-        contacts=[{'id': 'k1', 'name': 'Priya Sharma', 'first_name': 'Priya', 'phone': '98765 43210'}, {'id': 'k2', 'name': 'Ravi', 'phone': 'n/a'},
-                  {'id': 'k4', 'name': 'Opt', 'phone': '9000011111'}],
-        companies=[{'id': 'co1', 'name': 'Acme'}], sms_sequences=[dict(SEQ)], sms_optouts=[{'owner_id': ORG, 'phone': '+919000011111'}], **extra)
+        contacts=[{'id': 'k1', 'owner_id': ORG, 'name': 'Priya Sharma', 'first_name': 'Priya', 'phone': '98765 43210'}, {'id': 'k2', 'owner_id': ORG, 'name': 'Ravi', 'phone': 'n/a'},
+                  {'id': 'k4', 'owner_id': ORG, 'name': 'Opt', 'phone': '9000011111'}],
+        companies=[{'id': 'co1', 'owner_id': ORG, 'name': 'Acme'}], sms_sequences=[dict(SEQ)], sms_optouts=[{'owner_id': ORG, 'phone': '+919000011111'}], **extra)
 
 
 def enroll(db, ids, now=INSIDE):
@@ -703,7 +703,7 @@ def test_sequences_and_auto_replies_are_validated_and_scoped_to_the_organization
 
 def test_enrolling_through_the_api_needs_consent_and_a_chosen_short_list(api):
     client, db = api
-    db.tables.update(deals=[{'id': 'd1', 'owner_id': ORG, 'contact_id': 'k1', 'title': 'Pilot'}], contacts=[{'id': 'k1', 'name': 'Priya', 'phone': '9876543210'}],
+    db.tables.update(deals=[{'id': 'd1', 'owner_id': ORG, 'contact_id': 'k1', 'title': 'Pilot'}], contacts=[{'id': 'k1', 'owner_id': ORG, 'name': 'Priya', 'phone': '9876543210'}],
                      sms_sequences=[dict(SEQ)])
     db.tables['sms_settings'][0]['opt_in_confirmed_at'] = None
     assert client.post('/api/raptor/sms/sequences/s1/enroll', json={'deal_ids': ['d1']}).status_code == 409
@@ -747,3 +747,10 @@ def test_a_paused_connection_still_honours_stop(twilio):
     out = engine.ingest_inbound(db, connection(), SECRET, {'From': '+919876543210', 'Body': 'STOP', 'MessageSid': 'SMp1'}, PUBLIC, now=INSIDE, quiet=True)
     assert out['action'] == 'optout' and engine.is_opted_out(db, ORG, '+919876543210')
     assert engine.ingest_inbound(db, connection(), SECRET, {'From': '+919876543211', 'Body': 'price?', 'MessageSid': 'SMp2'}, PUBLIC, now=INSIDE, quiet=True)['action'] == 'stored'
+
+
+def test_a_deal_pointing_at_another_companys_contact_is_never_texted():
+    db = deals_db()
+    db.tables['contacts'][0]['owner_id'] = 'other-org'
+    out = enroll(db, ['d1'])
+    assert out[0]['result'] == 'skipped' and not db.tables.get('sms_enrollments')

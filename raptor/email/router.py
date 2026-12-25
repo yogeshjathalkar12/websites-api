@@ -530,6 +530,11 @@ def _send_one_batch(campaign_id: str) -> dict:
         rate_limited = False
         for recipient in recipients:
             contact = recipient['email_contacts']
+            # a row can be written straight into the database: never send to a contact that belongs to another account
+            if contact.get('account_id', account['id']) != account['id']:
+                supabase.table('email_campaign_recipients').update({'status': 'skipped_suppressed'}).eq('id', recipient['id']).execute()
+                skipped += 1
+                continue
             if contact['email'] in suppressed:
                 supabase.table('email_campaign_recipients').update({'status': 'skipped_suppressed'}).eq('id', recipient['id']).execute()
                 skipped += 1

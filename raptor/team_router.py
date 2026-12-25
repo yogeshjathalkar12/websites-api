@@ -53,6 +53,8 @@ OTP_TTL = timedelta(minutes=10)
 OTP_RESEND_COOLDOWN = timedelta(seconds=60)
 OTP_MAX_ATTEMPTS = 5
 GRANT_TTL = timedelta(minutes=10)
+INVITE_TTL = timedelta(days=14)
+INVITE_DAILY_LIMIT = 30
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -194,8 +196,15 @@ _OWNED_DATA_TABLES = [
     ("email_accounts", "owner_id"), ("whatsapp_accounts", "owner_id"), ("ai_content_keys", "owner_id"),
     ("pitches", "owner_id"), ("prospect_dossiers", "owner_id"), ("pipeline", "owner_id"),
     ("competitors", "owner_id"), ("pattern_events", "owner_id"), ("system_dna", "owner_id"),
-    ("raptor_topups", "user_id"),
+    ("raptor_topups", "user_id"), ("tasks", "owner_id"), ("sms_messages", "owner_id"), ("quotes", "owner_id"),
+    ("phone_calls", "owner_id"), ("company_mail", "owner_id"), ("connections", "owner_id"),
 ]
+
+
+def _not_there(err: Exception) -> bool:
+    """The error says the table (or column) does not exist on this database."""
+    text = str(err).lower()
+    return any(s in text for s in ("does not exist", "could not find the table", "pgrst205", "42p01"))
 
 
 def _has_rows(sb, table: str, col: str, uid: str) -> bool:
@@ -203,8 +212,7 @@ def _has_rows(sb, table: str, col: str, uid: str) -> bool:
         res = sb.table(table).select(col, count="exact").eq(col, uid).limit(1).execute()
         return bool(res.count) or bool(res.data)
     except Exception as err:
-        text = str(err).lower()
-        if "does not exist" in text or "could not find the table" in text or "pgrst205" in text or "42p01" in text:
+        if _not_there(err):
             return False  # table not created on this database - nothing to count
         raise
 
@@ -220,10 +228,32 @@ def _find_auth_user(sb, email: str):
     return None
 
 
+def _check_can_join(sb, uid: str) -> None:
+    """Raises 409 unless this login may become a member of another organization: it has no team, no paid plan and no data of its
+    own. Checked when somebody is invited and AGAIN when they accept."""
+    member = sb.table("org_members").select("org_id,is_owner,status").eq("user_id", uid).limit(1).execute()
+    row = member.data[0] if member.data else None
+    if row and (row["org_id"] != uid or not row["is_owner"]):
+        raise HTTPException(status_code=409, detail="That account already belongs to another organization.")
+    if row and row["status"] != "active":
+        raise HTTPException(status_code=409, detail="That account has been removed from an organization and can't be added here.")
+
+    others = sb.table("org_members").select("id").eq("org_id", uid).neq("user_id", uid).limit(1).execute()
+    if others.data:
+        raise HTTPException(status_code=409, detail="That account runs its own team, so it can't join another.")
+
+    plan = sb.table("raptor_users").select("plan").eq("user_id", uid).limit(1).execute()
+    if plan.data and (plan.data[0].get("plan") or "Free").lower() != "free":
+        raise HTTPException(status_code=409, detail="That account is on a paid plan, so it can't be converted. A different work email is needed.")
+
+    for table, col in _OWNED_DATA_TABLES:
+        if _has_rows(sb, table, col, uid):
+            raise HTTPException(status_code=409, detail="That email already has a Raptor account with its own data, so it can't be added. A different work email is needed.")
+
+
 def _adopt_existing_account(sb, org_id: str, caller_id: str, email: str, permissions: dict, preset: str | None):
-    """The invited email already has a login. If that login is a one-person
-    organization with no data, no paid plan and no team of its own, turn it
-    into an employee of `org_id`; otherwise refuse with a specific reason."""
+    """The invited email already has a login. NOTHING about that account changes here: the invitation is only a record, and the
+    account joins the team when its owner signs in and accepts it (/invites/accept)."""
     try:
         target = _find_auth_user(sb, email)
         if target is None:
@@ -231,66 +261,150 @@ def _adopt_existing_account(sb, org_id: str, caller_id: str, email: str, permiss
         uid = str(target.id)
         if uid == caller_id:
             raise HTTPException(status_code=400, detail="That's your own email address.")
-
-        member = sb.table("org_members").select("org_id,is_owner,status").eq("user_id", uid).limit(1).execute()
-        row = member.data[0] if member.data else None
-        if row and (row["org_id"] != uid or not row["is_owner"]):
-            raise HTTPException(status_code=409, detail="That person already belongs to another organization, so they can't be added to yours.")
-        if row and row["status"] != "active":
-            raise HTTPException(status_code=409, detail="That account has been removed from an organization and can't be added here.")
-
-        others = sb.table("org_members").select("id").eq("org_id", uid).neq("user_id", uid).limit(1).execute()
-        if others.data:
-            raise HTTPException(status_code=409, detail="That person runs their own team, so they can't be added to yours.")
-
-        plan = sb.table("raptor_users").select("plan").eq("user_id", uid).limit(1).execute()
-        if plan.data and (plan.data[0].get("plan") or "Free").lower() != "free":
-            raise HTTPException(status_code=409, detail="That account is on a paid plan, so it can't be converted. Ask them to use a different work email.")
-
-        for table, col in _OWNED_DATA_TABLES:
-            if _has_rows(sb, table, col, uid):
-                raise HTTPException(
-                    status_code=409,
-                    detail="That email already has a Raptor account with its own data, so it can't be added. Ask them to use a different work email.",
-                )
+        _check_can_join(sb, uid)
     except HTTPException:
         raise
     except Exception as err:
-        log.error("adopt check failed for %s: %s", email, err)
+        log.error("invite check failed for %s: %s", email, err)
         raise HTTPException(status_code=502, detail="Could not check that account. Please try again.")
 
-    # Build the sign-in link FIRST - if that fails, nothing has been changed yet.
     try:
         link = sb.auth.admin.generate_link({"type": "magiclink", "email": email, "options": {"redirect_to": APP_URL}})
     except Exception as err:
-        log.error("adopt generate_link failed: %s", err)
+        log.error("invite generate_link failed: %s", err)
         raise HTTPException(status_code=502, detail="Could not create the invitation.")
 
     try:
-        # Deleting their one-person organization cascades away its owner
-        # membership row. If the insert below were to fail, they simply fall
-        # back to being a solo account again (no membership row = solo), so
-        # there is no state in which they lose access to their login.
-        sb.table("organizations").delete().eq("id", uid).execute()
-        sb.table("org_members").insert({
-            "org_id": org_id, "user_id": uid, "email": email, "is_owner": False,
-            "status": "invited", "preset": preset, "permissions": permissions, "invited_by": caller_id,
+        sb.table("org_invites").delete().eq("org_id", org_id).eq("user_id", uid).execute()
+        sb.table("org_invites").insert({
+            "org_id": org_id, "user_id": uid, "email": email, "permissions": permissions, "preset": preset,
+            "invited_by": caller_id, "expires_at": (_now() + INVITE_TTL).isoformat(),
         }).execute()
     except Exception as err:
-        log.error("adopt switch failed for %s: %s", email, err)
-        raise HTTPException(status_code=500, detail="Could not add that person to your team.")
+        if _not_there(err):
+            raise HTTPException(status_code=409, detail="That email already has a Raptor account, so it can't be added yet. Use a different work email.")
+        log.error("invite record failed for %s: %s", email, err)
+        raise HTTPException(status_code=500, detail="Could not record the invitation.")
 
+    details = {"email": email, "permissions": permissions, "existing_account": True}
     try:
         _send_email(
             email, "You've been invited to Raptor", "You've been invited to join a Raptor team",
-            "Click the button to accept the invitation and join the team. No password needed.", "Accept invitation", link.properties.action_link,
+            "Sign in, then choose whether to accept. Nothing about your account changes unless you do. The invitation ends in 14 days.",
+            "See the invitation", link.properties.action_link,
         )
     except HTTPException as mail_err:
-        _audit(org_id, caller_id, "member_invited", {"email": email, "permissions": permissions, "email_sent": False, "converted_existing_account": True})
-        raise HTTPException(status_code=502, detail=f"Member added, but the invitation email could not be sent ({mail_err.detail}). Fix that, then use Resend on their row.")
+        _audit(org_id, caller_id, "member_invited", {**details, "email_sent": False})
+        raise HTTPException(status_code=502, detail=f"The invitation is saved, but the email could not be sent ({mail_err.detail}). They will see it when they next sign in.")
 
-    _audit(org_id, caller_id, "member_invited", {"email": email, "permissions": permissions, "email_sent": True, "converted_existing_account": True})
-    return {"ok": True, "user_id": uid, "converted": True}
+    _audit(org_id, caller_id, "member_invited", {**details, "email_sent": True})
+    return {"ok": True, "waiting_for_them": True}
+
+
+def _limit_invitations(sb, org_id: str) -> None:
+    """At most INVITE_DAILY_LIMIT invitation emails per organization per day, so the invite button can't be used to mail strangers."""
+    try:
+        sent = (sb.table("audit_log").select("id", count="exact").eq("org_id", org_id)
+                .in_("action", ["member_invited", "invite_resent"]).gte("created_at", (_now() - timedelta(days=1)).isoformat())
+                .execute().count or 0)
+    except Exception as err:
+        log.warning("invitation limit check skipped for %s: %s", org_id, err)
+        return
+    if sent >= INVITE_DAILY_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many invitations today. Please try again tomorrow.")
+
+
+def _open_invites(sb, column: str, value: str) -> list:
+    try:
+        rows = sb.table("org_invites").select("*").eq(column, value).execute().data or []
+    except Exception as err:
+        if _not_there(err):
+            return []
+        raise
+    return [r for r in rows if _parse_ts(r["expires_at"]) > _now()]
+
+
+class InviteRef(BaseModel):
+    id: str
+
+
+@router.get("/invites")
+def list_invites(user_id: str = Depends(get_current_user)):
+    """Invitations to existing accounts that have not been answered yet."""
+    org_id, _ = _admin_org(user_id)
+    return [{"id": r["id"], "email": r["email"], "expires_at": r["expires_at"]} for r in _open_invites(_client(), "org_id", org_id)]
+
+
+@router.post("/invites/withdraw")
+def withdraw_invite(body: InviteRef, user_id: str = Depends(get_current_user)):
+    org_id, _ = _admin_org(user_id)
+    _client().table("org_invites").delete().eq("id", body.id).eq("org_id", org_id).execute()
+    _audit(org_id, user_id, "invite_withdrawn", {"invite_id": body.id})
+    return {"ok": True}
+
+
+@router.get("/invites/mine")
+def my_invites(user_id: str = Depends(get_current_user)):
+    sb = _client()
+    out = []
+    for r in _open_invites(sb, "user_id", user_id):
+        owner = sb.table("org_members").select("email").eq("org_id", r["org_id"]).eq("is_owner", True).limit(1).execute().data
+        out.append({"id": r["id"], "from": owner[0]["email"] if owner else None, "expires_at": r["expires_at"]})
+    return out
+
+
+def _my_invite(sb, invite_id: str, user_id: str) -> dict:
+    found = [r for r in _open_invites(sb, "user_id", user_id) if str(r["id"]) == invite_id]
+    if not found:
+        raise HTTPException(status_code=404, detail="That invitation is no longer open.")
+    return found[0]
+
+
+@router.post("/invites/accept")
+def accept_team_invite(body: InviteRef, user_id: str = Depends(get_current_user)):
+    """The person signed in to the invited account says yes: only now does their own empty workspace give way to the team."""
+    sb = _client()
+    invite = _my_invite(sb, body.id, user_id)
+    org_id = invite["org_id"]
+    _check_can_join(sb, user_id)
+    _require_free_seat(sb, org_id)
+    try:
+        # Removing their one-person organization removes its owner membership row. If the insert failed they would simply be a
+        # solo account again (no membership row = solo), so there is no state in which they lose access to their login.
+        sb.table("organizations").delete().eq("id", user_id).execute()
+        sb.table("org_members").insert({
+            "org_id": org_id, "user_id": user_id, "email": invite["email"], "is_owner": False, "status": "active",
+            "accepted_at": _now().isoformat(), "preset": invite.get("preset"), "permissions": invite.get("permissions") or {},
+            "invited_by": invite.get("invited_by"),
+        }).execute()
+    except Exception as err:
+        log.error("accepting an invitation failed for %s: %s", user_id, err)
+        raise HTTPException(status_code=500, detail="Could not join the team. Please try again.")
+    sb.table("org_invites").delete().eq("user_id", user_id).execute()
+    _audit(org_id, user_id, "member_joined", {"email": invite["email"]})
+    return {"ok": True}
+
+
+@router.post("/invites/decline")
+def decline_team_invite(body: InviteRef, user_id: str = Depends(get_current_user)):
+    sb = _client()
+    invite = _my_invite(sb, body.id, user_id)
+    sb.table("org_invites").delete().eq("id", body.id).eq("user_id", user_id).execute()
+    _audit(invite["org_id"], user_id, "invite_declined", {"email": invite["email"]})
+    return {"ok": True}
+
+
+@router.post("/decline-membership")
+def decline_membership(user_id: str = Depends(get_current_user)):
+    """A person shown "you've been invited" says no: the unanswered membership goes away and they are on their own account."""
+    sb = _client()
+    res = sb.table("org_members").select("org_id,status,email").eq("user_id", user_id).limit(1).execute()
+    row = res.data[0] if res.data else None
+    if not row or row["status"] != "invited" or row["org_id"] == user_id:
+        raise HTTPException(status_code=404, detail="There is no unanswered invitation.")
+    sb.table("org_members").delete().eq("user_id", user_id).eq("status", "invited").execute()
+    _audit(row["org_id"], user_id, "invite_declined", {"email": row.get("email")})
+    return {"ok": True}
 
 
 class InviteBody(BaseModel):
@@ -320,6 +434,7 @@ def invite_member(body: InviteBody, user_id: str = Depends(get_current_user)):
         raise HTTPException(status_code=409, detail=msg)
 
     _require_free_seat(sb, org_id)
+    _limit_invitations(sb, org_id)
 
     try:
         link = sb.auth.admin.generate_link({
@@ -379,6 +494,7 @@ def resend_invite(body: UserBody, user_id: str = Depends(get_current_user)):
     )
     if not res.data or res.data[0]["status"] != "invited":
         raise HTTPException(status_code=404, detail="No pending invitation for that member.")
+    _limit_invitations(sb, org_id)
     email = res.data[0]["email"]
     try:
         link = sb.auth.admin.generate_link({"type": "magiclink", "email": email, "options": {"redirect_to": APP_URL}})
