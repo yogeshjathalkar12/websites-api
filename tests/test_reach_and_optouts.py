@@ -242,3 +242,26 @@ def test_a_status_report_from_meta_is_still_recorded(monkeypatch):
                       'statuses': [{'recipient_id': '919999999999', 'status': 'delivered', 'id': 'wamid.1'}]}}]}]}).encode()
     asyncio.run(wa.inbound_webhook(Req(body), signed(body, 'the-server-app-secret')))
     assert [e['event_type'] for e in db.data['whatsapp_events']] == ['delivered']
+
+
+def test_a_number_connected_elsewhere_or_not_proved_is_refused(monkeypatch):
+    wa_db(monkeypatch)
+    form = {'label': 'x', 'phone_number_id': 'p1', 'waba_id': 'w', 'access_token': 'tok'}
+    with pytest.raises(HTTPException) as err:
+        wa.create_account(form, 'somebody-else')
+    assert err.value.status_code == 409
+    monkeypatch.setattr(wa.httpx, 'get', lambda *a, **k: type('R', (), {'status_code': 400, 'json': lambda self: {}})())
+    with pytest.raises(HTTPException) as err:
+        wa.create_account({**form, 'phone_number_id': '555'}, 'me')
+    assert err.value.status_code == 400
+
+
+def test_a_second_account_on_a_number_does_not_take_the_messages(monkeypatch):
+    db = wa_db(monkeypatch)
+    db.data['whatsapp_accounts'] = [{'id': 'late', 'phone_number_id': 'p1', 'created_at': '2026-12-02'},
+                                    {'id': 'first', 'phone_number_id': 'p1', 'created_at': '2026-12-01'}]
+    monkeypatch.setattr(wa, 'META_APP_SECRET', 'the-server-app-secret')
+    body = json.dumps({'entry': [{'changes': [{'value': {'metadata': {'phone_number_id': 'p1'},
+                      'statuses': [{'recipient_id': '919999999999', 'status': 'read', 'id': 'wamid.2'}]}}]}]}).encode()
+    asyncio.run(wa.inbound_webhook(Req(body), signed(body, 'the-server-app-secret')))
+    assert [e['account_id'] for e in db.data['whatsapp_events']] == ['first']

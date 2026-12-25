@@ -80,6 +80,10 @@ def create_account(payload: dict = Body(...), user_id: str = Depends(get_current
         'encrypted_access_token': key_vault.encrypt_key(payload['access_token'].strip()),
         'catalog_id': (payload.get('catalog_id') or '').strip() or None,
     }
+    taken = supabase.table('whatsapp_accounts').select('owner_id').eq('phone_number_id', row['phone_number_id']).execute().data or []
+    if any(t.get('owner_id') != user_id for t in taken):
+        raise HTTPException(status_code=409, detail="That WhatsApp number is already connected to another Raptor account.")
+    _prove_number(row['phone_number_id'], payload['access_token'].strip())
     app_secret = str(payload.get('app_secret') or '').strip()
     if app_secret:
         row['encrypted_app_secret'] = key_vault.encrypt_key(app_secret)
@@ -90,6 +94,19 @@ def create_account(payload: dict = Body(...), user_id: str = Depends(get_current
     account.pop('encrypted_access_token', None)
     account.pop('encrypted_app_secret', None)
     return account
+
+
+def _prove_number(phone_number_id: str, access_token: str) -> None:
+    """Asks Meta for this number with this token, so nobody can connect (and receive the messages of) a number that is not theirs."""
+    if not phone_number_id.isdigit():
+        raise HTTPException(status_code=400, detail="The Phone Number ID is made of digits only. Copy it from your Meta app.")
+    try:
+        res = httpx.get(f"https://graph.facebook.com/v21.0/{phone_number_id}", params={'fields': 'id'},
+                        headers={'Authorization': f'Bearer {access_token}'}, timeout=15)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Could not reach Meta to check the number. Try again in a minute.")
+    if res.status_code != 200 or str((res.json() or {}).get('id')) != phone_number_id:
+        raise HTTPException(status_code=400, detail="Meta did not confirm that this access token can use that Phone Number ID. Check both.")
 
 
 def _own_account(account_id: str, user_id: str) -> dict:
@@ -859,19 +876,27 @@ async def inbound_webhook(request: Request, x_hub_signature_256: str = Header(No
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=400, detail="Not a webhook message.")
     by_server = signature_matches(body, x_hub_signature_256, META_APP_SECRET)
-    verified, any_verified = [], by_server
+    verified, also_stop, any_verified = [], [], by_server
     for change in changes:
         value = change.get('value', {})
         phone_number_id = value.get('metadata', {}).get('phone_number_id')
         rows = (supabase.table('whatsapp_accounts').select('*').eq('phone_number_id', phone_number_id).execute().data or []) if phone_number_id else []
-        for row in rows:
+        matching = []
+        for row in sorted(rows, key=lambda r: str(r.get('created_at') or '')):
             own = _app_secret(row)
             if signature_matches(body, x_hub_signature_256, own) if own else by_server:
-                verified.append((value, row['id']))
-                any_verified = True
-                break
+                matching.append(row['id'])
+        if matching:
+            any_verified = True
+            verified.append((value, matching[0]))        # the first to connect the number gets the conversation
+            also_stop.extend((value, other) for other in matching[1:])
     if not any_verified:
         raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+
+    for value, account_id in also_stop:          # any other account on the same number still has to honour STOP
+        for message in value.get('messages', []):
+            if _is_stop((message.get('text') or {}).get('body', '')):
+                _record_stop(account_id, message.get('from'))
 
     for value, account_id in verified:
 
