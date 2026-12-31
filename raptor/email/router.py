@@ -62,6 +62,7 @@ from . import ab_testing
 from . import analytics
 from . import reputation
 from . import company_mail
+from . import contact_rules
 from . import sending
 from .spintax import render_email
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours, send_limit
@@ -458,6 +459,44 @@ NO_RECIPIENTS = ("Nobody is in this campaign's audience, so nothing was sent. Ad
                  "\"Add my CRM contacts\"), or check the audience tag.")
 
 
+CAMPAIGN_ROUNDS = 10          # how many times one run looks for people who need not wait, CHUNK people at a time
+
+
+def _next_recipients(campaign: dict, account: dict, take: int):
+    """(up to `take` pending recipients who may be emailed now, how many were put aside). People another campaign, sequence or trigger emailed too
+    recently (contact_rules.py) keep their place: they stay 'pending' with a time to look again, and never stand in the way of the others."""
+    def pending():
+        return supabase.table('email_campaign_recipients').select('*, email_contacts(*)').eq('campaign_id', campaign['id']).eq('status', 'pending')
+
+    if not contact_rules.installed(account):
+        return pending().limit(take).execute().data or [], 0
+    days = contact_rules.days_for(account, campaign)
+    ready, put_aside, seen = [], 0, set()
+    for _ in range(CAMPAIGN_ROUNDS):
+        now = datetime.now(timezone.utc)
+        # the ones found so far are still 'pending', so that many more are asked for
+        rows = [r for r in (pending().or_(f"wait_until.is.null,wait_until.lte.{now.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+                            .limit(contact_rules.CHUNK + len(ready)).execute().data or [])
+                if r['id'] not in seen]
+        if not rows:
+            break
+        seen.update(r['id'] for r in rows)
+        wait = contact_rules.waiting(account, f"campaign:{campaign['id']}", days, [r['email_contacts']['email'] for r in rows], now)
+        by_time = {}
+        for r in rows:
+            until = wait.get(str(r['email_contacts']['email']).strip().lower())
+            if until is None:
+                ready.append(r)
+            else:
+                by_time.setdefault(contact_rules.look_again_at(until, now), []).append(r['id'])
+        for again, ids in by_time.items():
+            supabase.table('email_campaign_recipients').update({'wait_until': again}).in_('id', ids).execute()
+            put_aside += len(ids)
+        if len(ready) >= take:
+            break
+    return ready[:take], put_aside
+
+
 def _send_one_batch(campaign_id: str) -> dict:
     """Sends up to BATCH_SIZE pending recipients for one campaign, right
     now, no sleep. Returns a small status dict rather than raising for
@@ -506,17 +545,14 @@ def _send_one_batch(campaign_id: str) -> dict:
         # No tag/segment filter needed here anymore — _ensure_recipients_populated
         # already resolved the audience once, so every row for this
         # campaign_id already matches by construction.
-        recipients = (
-            supabase.table('email_campaign_recipients')
-            .select('*, email_contacts(*)')
-            .eq('campaign_id', campaign_id)
-            .eq('status', 'pending')
-            .limit(take)
-            .execute()
-            .data
-        )
+        recipients, _ = _next_recipients(campaign, account, take)
 
         if not recipients:
+            if contact_rules.installed(account):
+                waiting = supabase.table('email_campaign_recipients').select('id', count='exact').eq('campaign_id', campaign_id).eq('status', 'pending').limit(1).execute()
+                if waiting.data:         # not finished: the scheduled run goes on with it until everybody's days are over
+                    supabase.table('email_campaigns').update({'status': 'sending'}).eq('id', campaign_id).execute()
+                    return {'skipped': 'everyone_waiting', 'waiting': waiting.count or len(waiting.data)}
             if not supabase.table('email_campaign_recipients').select('id').eq('campaign_id', campaign_id).limit(1).execute().data:
                 return {'skipped': 'no_recipients', 'detail': NO_RECIPIENTS}
             supabase.table('email_campaigns').update({'status': 'done'}).eq('id', campaign_id).execute()

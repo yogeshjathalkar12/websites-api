@@ -32,6 +32,7 @@ from raptor.utility.raptor_auth import supabase
 from raptor.utility.paging import all_rows
 from . import tracking
 from . import company_mail
+from . import contact_rules
 from . import providers
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
@@ -77,7 +78,7 @@ def process_due_followups(limit: int = 100) -> dict:
 
     followups = (
         supabase.table('campaign_followups')
-        .select('*, email_campaigns(id, account_id, email_accounts(*))')
+        .select('*, email_campaigns(*, email_accounts(*))')
         .eq('is_active', True)
         .execute()
         .data
@@ -102,30 +103,22 @@ def process_due_followups(limit: int = 100) -> dict:
             continue
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=followup['wait_hours'])).isoformat()
 
-        eligible = (
-            supabase.table('email_campaign_recipients')
-            .select('*, email_contacts(*)')
-            .eq('campaign_id', campaign['id'])
-            .eq('status', 'sent')
-            .lte('sent_at', cutoff)
-            .limit(limit)
-            .execute()
-            .data
-        ) or []
+        # Everybody, not the first `limit`: people who were done before or who wait must never stand in front of the ones whose turn it is.
+        eligible = all_rows(lambda: supabase.table('email_campaign_recipients').select('*, email_contacts(*)')
+                            .eq('campaign_id', campaign['id']).eq('status', 'sent').lte('sent_at', cutoff))
         if not eligible:
             continue
 
-        already_done = {
-            row['recipient_id'] for row in
-            supabase.table('campaign_followup_sends').select('recipient_id').eq('followup_id', followup['id']).execute().data
-        }
+        already_done = {row['recipient_id'] for row in
+                        all_rows(lambda: supabase.table('campaign_followup_sends').select('recipient_id').eq('followup_id', followup['id']))}
+        eligible = [r for r in eligible if r['id'] not in already_done]
+        # A follow-up belongs to its campaign: it has the campaign's number of days, and the campaign's own email never holds it back.
+        waiting, asked = {}, set()
         suppressed_emails = {row['email'] for row in all_rows(lambda: supabase.table('email_suppressions').select('email').eq('account_id', account['id']))}
 
-        for recipient in eligible:
+        for position, recipient in enumerate(eligible):
             if processed >= limit:
                 break
-            if recipient['id'] in already_done:
-                continue
 
             contact = recipient['email_contacts']
             # a row can be written straight into the database: never send to a contact that belongs to another account
@@ -162,6 +155,14 @@ def process_due_followups(limit: int = 100) -> dict:
                     continue
                 if sent_today_count(account) >= todays_allowed_volume(account):
                     results['skipped_no_capacity'] += 1
+                    continue
+                email = contact['email'].strip().lower()
+                if email not in asked:           # asked for CHUNK people at a time, starting with this one
+                    part = [r['email_contacts']['email'] for r in eligible[position:position + contact_rules.CHUNK]]
+                    asked.update(e.strip().lower() for e in part)
+                    waiting.update(contact_rules.waiting(account, f"campaign:{campaign['id']}", contact_rules.days_for(account, campaign), part))
+                if email in waiting:             # nothing is recorded, so a later run looks at them again
+                    results['waiting'] = results.get('waiting', 0) + 1
                     continue
 
             unsub_link = unsubscribe_url(account['id'], contact['email'])

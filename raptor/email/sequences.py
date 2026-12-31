@@ -56,6 +56,7 @@ from raptor.utility.raptor_auth import supabase
 from raptor.utility.paging import all_rows
 from . import tracking
 from . import company_mail
+from . import contact_rules
 from . import providers
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
@@ -208,6 +209,11 @@ def _hold_enrollment(enrollment: dict) -> None:
     supabase.table('email_sequence_enrollments').update({'next_send_at': later}).eq('id', enrollment['id']).execute()
 
 
+def _wait_enrollment(enrollment: dict, until: datetime) -> None:
+    """Another flow emailed this person too recently (contact_rules.py): the same step is tried again later, nothing is skipped."""
+    supabase.table('email_sequence_enrollments').update({'next_send_at': contact_rules.look_again_at(until)}).eq('id', enrollment['id']).execute()
+
+
 def process_due_sequence_steps(limit: int = 100) -> dict:
     results = {
         'sent': 0, 'completed': 0, 'stopped_suppressed': 0,
@@ -269,6 +275,7 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
 
         suppressed_emails = {row['email'] for row in all_rows(lambda: supabase.table('email_suppressions').select('email').eq('account_id', account['id']))}
 
+        waiting = None                    # asked once per sequence, and only when somebody is really about to be emailed
         for enrollment in due:
             if processed >= limit:
                 break
@@ -322,6 +329,14 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                     continue
                 if sent_today_count(account) >= todays_allowed_volume(account):
                     results['skipped_no_capacity'] += 1
+                    continue
+                if waiting is None:
+                    waiting = contact_rules.waiting(account, f"sequence:{seq['id']}", contact_rules.days_for(account, seq), [e['email_contacts']['email'] for e in due])
+                until = waiting.get(contact['email'].strip().lower())
+                if until:
+                    _wait_enrollment(enrollment, until)
+                    results['waiting'] = results.get('waiting', 0) + 1
+                    processed += 1
                     continue
 
             # The files of this step go with every email of it. If they cannot (too big, gone), this person waits: nothing goes without its files.

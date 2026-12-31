@@ -44,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 from raptor.utility.raptor_auth import supabase
 from . import tracking
 from . import company_mail
+from . import contact_rules
 from . import providers
 from . import sequences
 from .spintax import render_email
@@ -98,6 +99,18 @@ def emit_event(account_id: str, event_key: str, contact_email: str,
 def _hold_event(event: dict) -> None:
     later = (datetime.now(timezone.utc) + timedelta(minutes=providers.HOLD_MINUTES)).isoformat()
     supabase.table('email_trigger_events').update({'scheduled_for': later}).eq('id', event['id']).execute()
+
+
+def _wait_event(event: dict, trigger: dict, until: datetime) -> str:
+    """Another flow emailed this person too recently (contact_rules.py): 'waiting', or 'skipped_too_late' when the moment would be over by then."""
+    moment = event.get('created_at')
+    if moment:
+        moment = contact_rules._when(moment) + timedelta(minutes=trigger.get('delay_minutes') or 0)
+        if until > moment + contact_rules.LATE_AFTER:
+            supabase.table('email_trigger_events').update({'status': 'skipped_too_late'}).eq('id', event['id']).execute()
+            return 'skipped_too_late'
+    supabase.table('email_trigger_events').update({'scheduled_for': contact_rules.look_again_at(until)}).eq('id', event['id']).execute()
+    return 'waiting'
 
 
 def process_due_trigger_events(limit: int = 25) -> dict:
@@ -188,6 +201,12 @@ def process_due_trigger_events(limit: int = 25) -> dict:
                 continue  # stays 'pending' — a later tick catches it once hours open
             if sent_today_count(account) >= todays_allowed_volume(account):
                 results['skipped_no_capacity'] += 1
+                continue
+            until = contact_rules.waiting(account, f"trigger:{trigger['id']}", contact_rules.days_for_trigger(account, trigger),
+                                          [event['contact_email']]).get(event['contact_email'].strip().lower())
+            if until:
+                outcome = _wait_event(event, trigger, until)
+                results[outcome] = results.get(outcome, 0) + 1
                 continue
 
         files = trigger.get('attachments') or None
