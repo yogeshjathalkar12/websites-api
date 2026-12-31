@@ -89,6 +89,9 @@ class DB:
     def table(self, name):
         return Query(self, name)
 
+    def rpc(self, name, args=None):
+        raise RuntimeError(f"PGRST202 Could not find the function public.{name}")          # this database has no 2026-12-31_b_whatsapp_daily.sql
+
 
 def test_a_list_longer_than_one_answer_is_read_whole():
     db = DB(email_suppressions=[{'id': str(i), 'email': f'{i}@x.test'} for i in range(2500)])

@@ -85,6 +85,9 @@ class FakeDB:
     def table(self, name):
         return Query(self, name)
 
+    def rpc(self, name, args=None):
+        raise RuntimeError(f"PGRST202 Could not find the function public.{name}")          # this database has no 2026-12-31_b_whatsapp_daily.sql
+
     def row(self, deal_id):
         return next(r for r in self.tables['deal_whatsapp'] if r['deal_id'] == deal_id)
 

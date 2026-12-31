@@ -30,6 +30,8 @@ Endpoints:
   POST /sequences/{id}/enroll       — add contacts to a running sequence
   POST /reply                       — manual free-text reply from the CRM ContactPanel
   POST /send-now                    — one message delivered immediately to any number (free text inside the 24h window, or an approved template)
+  GET  /files/{event_id}            — a short-lived link to a photo, voice note or document somebody sent
+  POST /suggest                     — a suggested answer and next step for one chat (never sent from here)
   POST /tick                        — cron-only, advances broadcasts + due sequence steps
   GET  /webhook                     — Meta's one-time verification handshake
   POST /webhook                     — inbound messages: opt-out keywords, trigger matching, status updates
@@ -41,13 +43,14 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from fastapi import APIRouter, HTTPException, Depends, Body, Request, Header
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Depends, Body, Request, Header
 from fastapi.responses import PlainTextResponse
 
 from raptor.utility.raptor_auth import get_current_user, supabase, pro_required, _billing_user_id
 from raptor.utility.paging import all_rows
 from . import key_vault
 from . import flow_engine
+from . import inbox
 from .providers import get_provider
 from .warmup import todays_allowed_volume
 from .security import signature_matches, META_APP_SECRET, META_WEBHOOK_VERIFY_TOKEN
@@ -257,6 +260,13 @@ def _crm_contact_id_for(account_id: str, phone: str) -> str | None:
     """Looks up whether this account+phone pair is linked to a CRM contact.
     Returns None for numbers that aren't (e.g. a cold broadcast target with
     no matching CRM record) — callers use this to decide whether to log."""
+    try:                                     # by the number itself, however it was typed into the CRM (2026-12-31_b_whatsapp_daily.sql)
+        found = supabase.rpc('wa_contact_for', {'p_account': account_id, 'p_phone': phone}).execute().data
+        if found:
+            return found
+    except Exception as err:
+        if not inbox.not_installed(err):
+            print(f"Contact lookup failed: {type(err).__name__}")
     row = (
         supabase.table('whatsapp_contacts')
         .select('crm_contact_id')
@@ -718,6 +728,79 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
 # Manual reply from the CRM ContactPanel (Phase 1)
 # ---------------------------------------------------------------------------
 
+def _account_for(account_id: str, phone: str, user_id: str) -> tuple:
+    """(account, chat) when this person may write to this number from this account: the one who connected it, or anybody of the company who may
+    see that chat (the same rule as the inbox)."""
+    account = (supabase.table('whatsapp_accounts').select('*').eq('id', account_id).limit(1).execute().data or [None])[0]
+    if not account:
+        raise HTTPException(status_code=404, detail="WhatsApp account not found.")
+    chat = (supabase.table('whatsapp_conversations').select('*').eq('account_id', account_id).eq('contact_phone', phone).limit(1).execute().data or [None])[0]
+    if account['owner_id'] != user_id and not (chat and inbox.can_see(supabase, user_id, chat['id'])):
+        raise HTTPException(status_code=403, detail="You can only answer chats that are yours or your contacts'.")
+    return account, chat
+
+
+def _window_closed(chat: dict | None) -> bool:
+    """WhatsApp's own rule: free text only within 24 hours of their last message. Unknown counts as open (Meta decides)."""
+    try:
+        return bool(chat and chat.get('last_inbound_at')) and datetime.now(timezone.utc) - datetime.fromisoformat(str(chat['last_inbound_at']).replace('Z', '+00:00')) > timedelta(hours=24)
+    except (ValueError, TypeError):
+        return False
+
+
+def _note_sender(message_id: str, account_id: str, user_id: str) -> None:
+    """Who of the company wrote it. Separate and best effort: the message has gone out already."""
+    try:
+        supabase.table('whatsapp_events').update({'sent_by': user_id}).eq('account_id', account_id).eq('provider_message_id', message_id).eq('event_type', 'sent').execute()
+    except Exception as err:
+        if not inbox.not_installed(err):
+            print(f"Could not note the sender: {type(err).__name__}")
+
+
+def _chat_for(conversation_id: str, user_id: str) -> tuple:
+    chat = (supabase.table('whatsapp_conversations').select('*').eq('id', conversation_id).limit(1).execute().data or [None])[0] if conversation_id else None
+    account = (supabase.table('whatsapp_accounts').select('*').eq('id', chat['account_id']).limit(1).execute().data or [None])[0] if chat else None
+    if not account or (account['owner_id'] != user_id and not inbox.can_see(supabase, user_id, chat['id'])):
+        raise HTTPException(status_code=404, detail="That chat was not found.")
+    return account, chat
+
+
+@router.get("/files/{event_id}", dependencies=[Depends(pro_required)])
+def message_file(event_id: str, user_id: str = Depends(get_current_user)):
+    row = (supabase.table('whatsapp_events').select('id, conversation_id, media').eq('id', event_id).limit(1).execute().data or [None])[0]
+    account, _chat = _chat_for(str((row or {}).get('conversation_id') or ''), user_id)
+    try:
+        media = inbox.keep_file(supabase, event_id, key_vault.decrypt_key(account['encrypted_access_token']))
+    except inbox.FileProblem as err:
+        raise HTTPException(status_code=404, detail=str(err))
+    return inbox.file_link(supabase, media)
+
+
+SUGGEST_LIMIT, SUGGEST_WINDOW = 40, 600
+_suggest_times: dict = {}
+
+
+@router.post("/suggest", dependencies=[Depends(pro_required)])
+def suggest_answer(payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """Body: {"conversation_id"}. A draft for a person to read, change and send."""
+    account, chat = _chat_for(str(payload.get('conversation_id') or ''), user_id)
+    now = datetime.now(timezone.utc).timestamp()
+    recent = [x for x in _suggest_times.get(user_id, []) if now - x < SUGGEST_WINDOW]
+    if len(recent) >= SUGGEST_LIMIT:
+        raise HTTPException(status_code=429, detail="That is a lot of suggestions in a short time. Wait a few minutes.")
+    _suggest_times[user_id] = recent + [now]
+    rows = (supabase.table('whatsapp_events').select('direction, event_type, body_text, message_type, created_at').eq('conversation_id', chat['id'])
+            .in_('event_type', ['received', 'sent', 'sent_app']).order('created_at', desc=True).limit(20).execute().data or [])
+    talk = [(r['direction'] == 'inbound', r.get('body_text') or f"[{r.get('message_type') or 'message'}]") for r in reversed(rows) if r.get('message_type') != 'reaction']
+    if not talk:
+        raise HTTPException(status_code=400, detail="There is nothing to answer yet.")
+    name = chat.get('wa_name') or ''
+    if chat.get('crm_contact_id'):
+        found = supabase.table('contacts').select('name').eq('id', chat['crm_contact_id']).limit(1).execute().data
+        name = (found[0].get('name') if found else '') or name
+    return inbox.suggest(user_id, account.get('label') or '', name, talk, account.get('timezone'))
+
+
 @router.post("/reply", dependencies=[Depends(pro_required)])
 def send_manual_reply(payload: dict = Body(...), user_id: str = Depends(get_current_user)):
     """Body: {"account_id": "...", "phone": "...", "text": "..."}
@@ -731,12 +814,12 @@ def send_manual_reply(payload: dict = Body(...), user_id: str = Depends(get_curr
     text = str(payload.get('text') or '').strip()
     if not account_id or not phone or not text:
         raise HTTPException(status_code=400, detail="account_id, phone, and text are all required.")
+    if len(text) > 4096:
+        raise HTTPException(status_code=400, detail="A WhatsApp message can be up to 4096 characters.")
 
-    account = supabase.table('whatsapp_accounts').select('*').eq('id', account_id).single().execute().data
-    if not account:
-        raise HTTPException(status_code=404, detail="WhatsApp account not found.")
-    if account['owner_id'] != user_id:
-        raise HTTPException(status_code=403, detail="You don't own this WhatsApp account.")
+    account, chat = _account_for(account_id, phone, user_id)
+    if _window_closed(chat):
+        raise HTTPException(status_code=400, detail="They last wrote more than 24 hours ago, so WhatsApp only allows an approved template now.")
 
     is_suppressed = supabase.table('whatsapp_suppressions').select('id').eq('account_id', account_id).eq('phone', phone).limit(1).execute().data
     if is_suppressed:
@@ -756,6 +839,7 @@ def send_manual_reply(payload: dict = Body(...), user_id: str = Depends(get_curr
         'event_type': 'sent', 'body_text': text, 'provider_message_id': message_id,
         'conversation_id': conversation_id,
     }).execute()
+    _note_sender(message_id, account_id, user_id)
 
     _log_interaction(crm_contact_id, 'outbound', text)
 
@@ -818,12 +902,7 @@ def send_message_now(payload: dict = Body(...), user_id: str = Depends(get_curre
         if any(not p for p in params):
             raise HTTPException(status_code=400, detail="Fill in every variable of the template.")
 
-    account = supabase.table('whatsapp_accounts').select('*').eq('id', account_id).limit(1).execute().data
-    account = account[0] if account else None
-    if not account:
-        raise HTTPException(status_code=404, detail="WhatsApp account not found.")
-    if account['owner_id'] != user_id:
-        raise HTTPException(status_code=403, detail="You don't own this WhatsApp account.")
+    account, _chat = _account_for(account_id, phone, user_id)
     if supabase.table('whatsapp_suppressions').select('id').eq('account_id', account_id).eq('phone', phone).limit(1).execute().data:
         raise HTTPException(status_code=400, detail="This person has opted out, so they cannot be messaged.")
     if not _send_now_allowed(user_id):
@@ -898,8 +977,94 @@ def _record_stop(account_id: str, phone: str) -> None:
         supabase.table('whatsapp_suppressions').insert({'account_id': account_id, 'phone': phone, 'reason': 'opted_out'}).execute()
 
 
+def _answer_by_itself(account_id, account_row, from_phone, match_key, text_body, crm_contact_id, conversation_id) -> None:
+    """A running flow, the start of a flow, or a keyword reply: the first that fits answers."""
+    # Phase 4: an active flow session takes priority over
+    # everything else — the contact is mid-conversation with a
+    # bot flow and this message is their answer to it.
+    active_session = flow_engine.get_active_session(supabase, account_id, from_phone)
+    if active_session:
+        try:
+            decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
+            provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
+            flow_engine.advance_flow_session(
+                supabase, provider, account_row, from_phone, active_session,
+                match_key, text_body, crm_contact_id, conversation_id,
+                touch_conversation_fn=_touch_conversation,
+                log_interaction_fn=_log_interaction,
+            )
+        except Exception as err:
+            print(f"Flow session advance failed for {from_phone}: {err}")
+        return
+
+    # No active session — does this message START a flow?
+    # Flows are checked before plain keyword triggers; if a
+    # message could match both, the flow wins.
+    matched_flow = flow_engine.find_flow_for_keyword(supabase, account_id, match_key)
+    if matched_flow:
+        start_node_id = flow_engine.get_flow_start_node_id(matched_flow['definition'])
+        if start_node_id:
+            try:
+                decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
+                provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
+                flow_engine.run_flow(
+                    supabase, provider, account_row, from_phone, matched_flow, start_node_id,
+                    {}, crm_contact_id, conversation_id, text_body,
+                    touch_conversation_fn=_touch_conversation,
+                    log_interaction_fn=_log_interaction,
+                )
+            except Exception as err:
+                print(f"Flow start failed for {from_phone}: {err}")
+            return
+
+    triggers = supabase.table('whatsapp_triggers').select('*').eq('account_id', account_id).eq('is_active', True).execute().data or []
+    for trig in triggers:
+        keyword = trig['keyword'].strip().lower()
+        matched = match_key == keyword if trig.get('match_type') == 'exact' else keyword in match_key
+        if matched:
+            try:
+                provider = _decrypted_provider(account_row)
+                reply_kind = trig.get('reply_kind', 'text')
+                payload = trig.get('reply_payload') or {}
+
+                if reply_kind == 'buttons':
+                    message_id = provider.send_interactive_buttons(from_phone, payload.get('body', ''), payload.get('buttons', []))
+                    sent_preview = payload.get('body', '')
+                elif reply_kind == 'list':
+                    message_id = provider.send_interactive_list(from_phone, payload.get('body', ''), payload.get('button_label', 'View options'), payload.get('rows', []))
+                    sent_preview = payload.get('body', '')
+                elif reply_kind == 'catalog':
+                    message_id = provider.send_catalog_message(from_phone, payload.get('body', ''), payload.get('thumbnail_product_retailer_id'))
+                    sent_preview = payload.get('body', '')
+                elif reply_kind == 'product':
+                    if not account_row.get('catalog_id'):
+                        print(f"Skipped product trigger for {from_phone}: account has no catalog_id set.")
+                        break
+                    message_id = provider.send_single_product(from_phone, account_row['catalog_id'], payload.get('product_retailer_id', ''))
+                    sent_preview = f"[Product: {payload.get('product_retailer_id', '')}]"
+                elif reply_kind == 'product_list':
+                    if not account_row.get('catalog_id'):
+                        print(f"Skipped product_list trigger for {from_phone}: account has no catalog_id set.")
+                        break
+                    message_id = provider.send_product_list(from_phone, account_row['catalog_id'], payload.get('body', ''), payload.get('sections', []))
+                    sent_preview = payload.get('body', '')
+                else:
+                    message_id = provider.send_text(from_phone, trig['reply_text'])
+                    sent_preview = trig['reply_text']
+
+                # No agent_id here -> _touch_conversation flips 'waiting' back to
+                # 'bot' since this was handled automatically, not by a human.
+                _touch_conversation(account_id, from_phone, 'outbound', sent_preview, crm_contact_id)
+                supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'outbound', 'event_type': 'sent', 'provider_message_id': message_id, 'body_text': sent_preview, 'conversation_id': conversation_id}).execute()
+                _log_interaction(crm_contact_id, 'outbound', sent_preview)
+            except Exception as err:
+                print(f"Trigger auto-reply failed for {from_phone}: {err}")
+            break  # first matching trigger wins, not a cascade of replies
+
+
 @router.post("/webhook")
-async def inbound_webhook(request: Request, x_hub_signature_256: str = Header(None)):
+async def inbound_webhook(request: Request, x_hub_signature_256: str = Header(None), background: BackgroundTasks = None):
+    background = background if background is not None else BackgroundTasks()
     body = await request.body()
     try:
         payload = json.loads(body)       # read only to find which account's secret to check it with; nothing is done before the check
@@ -931,34 +1096,33 @@ async def inbound_webhook(request: Request, x_hub_signature_256: str = Header(No
 
     for value, account_id in verified:
 
-        for message in value.get('messages', []):
-            from_phone = message.get('from')
-            msg_type = message.get('type')
+        for to, answered in inbox.echoes(value):                 # written by one of us in the WhatsApp Business app on the phone
+            inbox.record(supabase, account_id, to, 'outbound', answered)
+        earlier = inbox.history(value)
+        if earlier:
+            background.add_task(inbox.bring_in_history, supabase, account_id, earlier)
 
-            # Phase 3: a tapped button/list option arrives as an
-            # "interactive" message, not "text" — its id is what
-            # trigger keywords should match against, while its title
-            # is what we show/log as human-readable text.
-            if msg_type == 'interactive':
-                interactive = message.get('interactive', {})
-                if interactive.get('type') == 'button_reply':
-                    reply = interactive['button_reply']
-                else:
-                    reply = interactive.get('list_reply', {})
-                text_body = reply.get('title', '')
-                match_key = (reply.get('id') or '').strip().lower()
-            else:
-                text_body = (message.get('text', {}) or {}).get('body', '')
-                match_key = text_body.strip().lower()
+        names = inbox.names_in(value)
+        for message in value.get('messages', []):
+            m = inbox.read_message(message, names)
+            if not m or not m['phone']:
+                continue
+            # A tapped button or list option: its id is what keywords are matched against, its title is what people read.
+            from_phone, text_body, match_key = m['phone'], m['text'], m['key']
 
             if _is_stop(match_key):                  # first: nothing that fails afterwards may lose an opt-out
                 _record_stop(account_id, from_phone)
 
-            crm_contact_id = _crm_contact_id_for(account_id, from_phone)
-
-            conversation_id = _touch_conversation(account_id, from_phone, 'inbound', text_body, crm_contact_id)
-            supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'received', 'body_text': text_body, 'conversation_id': conversation_id}).execute()
-            _log_interaction(crm_contact_id, 'inbound', text_body)
+            kept = inbox.record(supabase, account_id, from_phone, 'inbound', m)
+            if kept and kept.get('duplicate'):       # Meta sends a message again when it is not sure we got it
+                continue
+            if kept:
+                crm_contact_id, conversation_id = kept.get('contact_id'), kept['conversation_id']
+            else:                                    # the database part has not been run yet: as before
+                crm_contact_id = _crm_contact_id_for(account_id, from_phone)
+                conversation_id = _touch_conversation(account_id, from_phone, 'inbound', text_body, crm_contact_id)
+                supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'received', 'body_text': text_body, 'conversation_id': conversation_id}).execute()
+                _log_interaction(crm_contact_id, 'inbound', text_body)
 
             if _is_stop(match_key):
                 supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'inbound', 'event_type': 'opted_out', 'conversation_id': conversation_id}).execute()
@@ -966,88 +1130,16 @@ async def inbound_webhook(request: Request, x_hub_signature_256: str = Header(No
                 continue
 
             account_row = supabase.table('whatsapp_accounts').select('*').eq('id', account_id).single().execute().data
-
-            # Phase 4: an active flow session takes priority over
-            # everything else — the contact is mid-conversation with a
-            # bot flow and this message is their answer to it.
-            active_session = flow_engine.get_active_session(supabase, account_id, from_phone)
-            if active_session:
-                try:
-                    decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
-                    provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
-                    flow_engine.advance_flow_session(
-                        supabase, provider, account_row, from_phone, active_session,
-                        match_key, text_body, crm_contact_id, conversation_id,
-                        touch_conversation_fn=_touch_conversation,
-                        log_interaction_fn=_log_interaction,
-                    )
-                except Exception as err:
-                    print(f"Flow session advance failed for {from_phone}: {err}")
+            if kept and m['media']:
+                background.add_task(inbox.keep_file_later, supabase, kept['event_id'], lambda sealed=account_row['encrypted_access_token']: key_vault.decrypt_key(sealed))
+            if m['type'] == 'reaction':              # a thumbs-up starts and answers nothing
                 continue
-
-            # No active session — does this message START a flow?
-            # Flows are checked before plain keyword triggers; if a
-            # message could match both, the flow wins.
-            matched_flow = flow_engine.find_flow_for_keyword(supabase, account_id, match_key)
-            if matched_flow:
-                start_node_id = flow_engine.get_flow_start_node_id(matched_flow['definition'])
-                if start_node_id:
-                    try:
-                        decrypted_token = key_vault.decrypt_key(account_row['encrypted_access_token'])
-                        provider = get_provider({'phone_number_id': account_row['phone_number_id'], 'access_token': decrypted_token})
-                        flow_engine.run_flow(
-                            supabase, provider, account_row, from_phone, matched_flow, start_node_id,
-                            {}, crm_contact_id, conversation_id, text_body,
-                            touch_conversation_fn=_touch_conversation,
-                            log_interaction_fn=_log_interaction,
-                        )
-                    except Exception as err:
-                        print(f"Flow start failed for {from_phone}: {err}")
-                    continue
-
-            triggers = supabase.table('whatsapp_triggers').select('*').eq('account_id', account_id).eq('is_active', True).execute().data or []
-            for trig in triggers:
-                keyword = trig['keyword'].strip().lower()
-                matched = match_key == keyword if trig.get('match_type') == 'exact' else keyword in match_key
-                if matched:
-                    try:
-                        provider = _decrypted_provider(account_row)
-                        reply_kind = trig.get('reply_kind', 'text')
-                        payload = trig.get('reply_payload') or {}
-
-                        if reply_kind == 'buttons':
-                            message_id = provider.send_interactive_buttons(from_phone, payload.get('body', ''), payload.get('buttons', []))
-                            sent_preview = payload.get('body', '')
-                        elif reply_kind == 'list':
-                            message_id = provider.send_interactive_list(from_phone, payload.get('body', ''), payload.get('button_label', 'View options'), payload.get('rows', []))
-                            sent_preview = payload.get('body', '')
-                        elif reply_kind == 'catalog':
-                            message_id = provider.send_catalog_message(from_phone, payload.get('body', ''), payload.get('thumbnail_product_retailer_id'))
-                            sent_preview = payload.get('body', '')
-                        elif reply_kind == 'product':
-                            if not account_row.get('catalog_id'):
-                                print(f"Skipped product trigger for {from_phone}: account has no catalog_id set.")
-                                break
-                            message_id = provider.send_single_product(from_phone, account_row['catalog_id'], payload.get('product_retailer_id', ''))
-                            sent_preview = f"[Product: {payload.get('product_retailer_id', '')}]"
-                        elif reply_kind == 'product_list':
-                            if not account_row.get('catalog_id'):
-                                print(f"Skipped product_list trigger for {from_phone}: account has no catalog_id set.")
-                                break
-                            message_id = provider.send_product_list(from_phone, account_row['catalog_id'], payload.get('body', ''), payload.get('sections', []))
-                            sent_preview = payload.get('body', '')
-                        else:
-                            message_id = provider.send_text(from_phone, trig['reply_text'])
-                            sent_preview = trig['reply_text']
-
-                        # No agent_id here -> _touch_conversation flips 'waiting' back to
-                        # 'bot' since this was handled automatically, not by a human.
-                        _touch_conversation(account_id, from_phone, 'outbound', sent_preview, crm_contact_id)
-                        supabase.table('whatsapp_events').insert({'account_id': account_id, 'contact_phone': from_phone, 'direction': 'outbound', 'event_type': 'sent', 'provider_message_id': message_id, 'body_text': sent_preview, 'conversation_id': conversation_id}).execute()
-                        _log_interaction(crm_contact_id, 'outbound', sent_preview)
-                    except Exception as err:
-                        print(f"Trigger auto-reply failed for {from_phone}: {err}")
-                    break  # first matching trigger wins, not a cascade of replies
+            try:
+                _answer_by_itself(account_id, account_row, from_phone, match_key, text_body, crm_contact_id, conversation_id)
+            except Exception as err:                 # the message is kept: a person gets it instead
+                print(f"Automatic answer failed for {from_phone}: {type(err).__name__}")
+            if kept:
+                inbox.tell_somebody(supabase, conversation_id)       # only when nothing answered it
 
         for status_update in value.get('statuses', []):
             recipient_phone = status_update.get('recipient_id', '')
