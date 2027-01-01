@@ -455,8 +455,8 @@ def _ensure_recipients_populated(campaign: dict) -> None:
 
 
 _EMAIL_SHAPE = re.compile(r'^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$')
-NO_RECIPIENTS = ("Nobody is in this campaign's audience, so nothing was sent. Add contacts to this mailbox's email list (the button "
-                 "\"Add my CRM contacts\"), or check the audience tag.")
+NO_RECIPIENTS = ("Nobody is in this campaign's audience, so nothing was sent. Choose people in Email > People, "
+                 "or check the segment or tag.")
 
 
 CAMPAIGN_ROUNDS = 10          # how many times one run looks for people who need not wait, CHUNK people at a time

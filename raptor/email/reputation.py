@@ -86,21 +86,24 @@ def _domain_of(email: str) -> str:
     return (email or '').split('@')[-1].strip().lower()
 
 
-def _doh_txt_lookup(hostname: str) -> list:
-    """Returns [] on any failure — no record, network hiccup, timeout —
-    rather than raising. A DNS blip shouldn't crash a health check; it
-    should just show up as 'not found', which is the honest answer for
-    'a lookup couldn't confirm this record exists' anyway."""
+def _doh_txt_lookup(hostname: str):
+    """The TXT records, [] when the name really has none, None when the lookup itself failed: a DNS hiccup must never be
+    shown to somebody as a missing record."""
     try:
         url = 'https://dns.google/resolve?' + urllib.parse.urlencode({'name': hostname, 'type': 'TXT'})
         # nosec B310 - the URL is built above with a fixed https:// scheme and host
         with urllib.request.urlopen(url, timeout=5) as resp:  # nosec B310
             data = json.loads(resp.read())
+        if data.get('Status') not in (0, 3):  # 0 = answered, 3 = no such name; anything else is the resolver's trouble
+            return None
         answers = data.get('Answer') or []
         return [a['data'].strip('"') for a in answers if a.get('type') == 16]  # DNS type 16 = TXT
     except Exception as err:
-        print(f"DNS TXT lookup failed for {hostname}: {err}")
-        return []
+        print(f"DNS TXT lookup failed: {type(err).__name__}")
+        return None
+
+
+_NO_SUCH_NAME = {getattr(socket, n) for n in ('EAI_NONAME', 'EAI_NODATA') if hasattr(socket, n)}
 
 
 def _is_domain_blocklisted(domain: str):
@@ -109,12 +112,13 @@ def _is_domain_blocklisted(domain: str):
     transient DNS failure never gets reported as a false-positive clean
     bill of health."""
     try:
-        socket.gethostbyname(f"{domain}.dbl.spamhaus.org")
-        return True  # an A record resolving means Spamhaus has this domain listed
-    except socket.gaierror:
-        return False  # NXDOMAIN — not listed
+        answer = socket.gethostbyname(f"{domain}.dbl.spamhaus.org")
+        # 127.0.1.x = listed. 127.255.255.x = Spamhaus refuses to answer this server (public resolver, too many questions): says nothing about the domain.
+        return True if answer.startswith('127.0.1.') and answer != '127.0.1.255' else None
+    except socket.gaierror as err:
+        return False if err.errno in _NO_SUCH_NAME else None  # only "no such name" means not listed; a timeout does not
     except Exception as err:
-        print(f"Blocklist check failed for {domain}: {err}")
+        print(f"Blocklist check failed: {type(err).__name__}")
         return None
 
 
@@ -123,18 +127,25 @@ def check_domain_authentication(account: dict) -> dict:
     results = {}
 
     spf_records = _doh_txt_lookup(domain)
-    has_spf = any(r.lower().startswith('v=spf1') for r in spf_records)
+    unread = {'status': 'unknown', 'detail': 'The lookup did not answer. It is tried again later.'}
+    has_spf = any(r.lower().startswith('v=spf1') for r in spf_records or [])
     results['spf'] = {
         'status': 'ok' if has_spf else 'warning',
         'detail': 'SPF record found' if has_spf else f'No SPF (v=spf1) TXT record found on {domain} — receiving servers can\'t verify you\'re allowed to send as this domain',
     }
 
+    if spf_records is None:
+        results['spf'] = dict(unread)
+
     dmarc_records = _doh_txt_lookup(f"_dmarc.{domain}")
-    has_dmarc = any(r.lower().startswith('v=dmarc1') for r in dmarc_records)
+    has_dmarc = any(r.lower().startswith('v=dmarc1') for r in dmarc_records or [])
     results['dmarc'] = {
         'status': 'ok' if has_dmarc else 'warning',
         'detail': 'DMARC record found' if has_dmarc else f'No DMARC (v=DMARC1) TXT record found on _dmarc.{domain}',
     }
+
+    if dmarc_records is None:
+        results['dmarc'] = dict(unread)
 
     # A DKIM record lives under a selector that depends on the mail provider
     # (Google, Microsoft and Zoho all differ), so there is no generic lookup.
@@ -202,6 +213,8 @@ def check_and_store(account: dict) -> dict:
     for check_type, result in checks.items():
         new_status = result['status']
         old_status = existing.get(check_type)
+        if new_status == 'unknown' and old_status not in (None, 'unknown'):
+            continue  # could not look this time: keep what was known, and never tell somebody it is solved
 
         if old_status is not None and old_status != new_status:
             went_worse = STATUS_RANK.get(new_status, 0) > STATUS_RANK.get(old_status, 0)
@@ -218,6 +231,25 @@ def check_and_store(account: dict) -> dict:
         }, on_conflict='account_id,check_type').execute()
 
     return checks
+
+
+def check_due(limit: int = 5, hours: int = 24, now=None) -> dict:
+    """The few mailboxes whose check is the oldest, each at most once a day: small enough for the ten-minute scheduled run (raptor/tick.py).
+    The mailbox's owner gets a notice when something turned worse, and Shoonya's private page shows it (2027-01-04_a_mail_health.sql)."""
+    now = now or datetime.now(timezone.utc)
+    accounts = supabase.table('email_accounts').select('*').order('created_at').limit(1000).execute().data or []
+    rows = supabase.table('email_reputation_status').select('account_id, checked_at').eq('check_type', 'spf').limit(1000).execute().data or []
+    last = {r['account_id']: datetime.fromisoformat(r['checked_at'].replace('Z', '+00:00')) for r in rows}
+    never = datetime.min.replace(tzinfo=timezone.utc)
+    due = sorted((a for a in accounts if last.get(a['id'], never) < now - timedelta(hours=hours)), key=lambda a: last.get(a['id'], never))
+    done = 0
+    for account in due[:limit]:
+        try:
+            check_and_store(account)
+            done += 1
+        except Exception as err:
+            print(f"Reputation check failed for one account: {type(err).__name__}")
+    return {'checked': done}
 
 
 def check_all_accounts() -> dict:

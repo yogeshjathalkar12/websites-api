@@ -113,10 +113,16 @@ def step_relay_files() -> dict:
     return {'removed': len(names)}
 
 
+def step_mail_health() -> dict:
+    """Looks at the sending domains of a few mailboxes connected on the web, each once a day, and tells the owner when something turned worse."""
+    from raptor.email import reputation
+    return reputation.check_due()
+
+
 # Order matters a little: what people are waiting on right now first, housekeeping last.
 STEPS = [
     ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email', step_email), ('whatsapp', step_whatsapp), ('sms', step_sms),
-    ('relay_files', step_relay_files),
+    ('relay_files', step_relay_files), ('mail_health', step_mail_health),
 ]
 
 

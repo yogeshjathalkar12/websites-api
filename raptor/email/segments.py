@@ -11,6 +11,9 @@ email_contacts. Two ways in:
       {"type": "not_opened_campaign", "campaign_id": "..."}
       {"type": "clicked_campaign", "campaign_id": "..."}
       {"type": "not_clicked_campaign", "campaign_id": "..."}
+      {"type": "city", "city": "Pune"}      the city of their company in the CRM
+      {"type": "replied"} / {"type": "not_replied"}   to anything the company sent; "not replied" = was emailed and never answered
+    The last three are answered by the database (email_segment_match, db/migrations/2027-01-03_a_email_segment_filters.sql).
     The opened/clicked conditions read directly off
     email_campaign_recipients.opened_at/clicked_at for that specific past
     campaign, scoped to recipients who were actually sent to
@@ -56,6 +59,13 @@ def _condition_contact_ids(account_id: str, condition: dict) -> set:
             all_sent = {r['contact_id'] for r in recipients}
             return all_sent - matched
         return matched
+
+    if ctype in ('city', 'replied', 'not_replied'):
+        value = str(condition.get('city') or '').strip()
+        if ctype == 'city' and not value:
+            return set()
+        # An error stops the campaign before anybody is chosen: a filter that could not be read must never mean "everyone".
+        return set(supabase.rpc('email_segment_match', {'p_account': account_id, 'p_kind': ctype, 'p_value': value or None}).execute().data or [])
 
     print(f"Unknown segment condition type '{ctype}' — treating as no match.")
     return set()
