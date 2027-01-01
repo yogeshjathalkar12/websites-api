@@ -31,6 +31,8 @@ not a style choice:
                             title 24 chars, description 72 chars), so we
                             truncate defensively rather than let Meta 400.
 """
+import re
+
 import httpx
 
 GRAPH_API_VERSION = "v21.0"
@@ -180,3 +182,30 @@ class MetaCloudProvider:
 
 def get_provider(account: dict) -> MetaCloudProvider:
     return MetaCloudProvider(account['phone_number_id'], account['access_token'])
+
+
+def read_template(row: dict) -> dict:
+    """One of Meta's template rows as the forms need it: how many {{n}} its text has, and which file it starts with."""
+    parts = {str(c.get('type', '')).upper(): c for c in row.get('components') or [] if isinstance(c, dict)}
+    body, header = str((parts.get('BODY') or {}).get('text') or ''), parts.get('HEADER') or {}
+    kind = {'IMAGE': 'image', 'VIDEO': 'video', 'DOCUMENT': 'document'}.get(str(header.get('format', '')).upper())
+    variables = len(set(re.findall(r'\{\{\s*([^{}]+?)\s*\}\}', body)))
+    urls = [b for b in (parts.get('BUTTONS') or {}).get('buttons') or [] if '{{' in str(b.get('url', ''))]
+    # a name in the heading, a changing button address or a product list need more than Raptor fills in
+    special = '{{' in str(header.get('text') or '') or bool(urls) or 'CAROUSEL' in parts
+    return {'name': row.get('name'), 'language': row.get('language'), 'category': row.get('category'), 'body': body[:1100], 'variables': variables, 'file': kind, 'special': special}
+
+
+def list_templates(waba_id: str, access_token: str) -> list:
+    """Every approved template of a WhatsApp Business Account (Meta answers in pages)."""
+    url, params, out = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{waba_id}/message_templates", {"fields": "name,language,status,category,components", "status": "APPROVED", "limit": 100}, []
+    for _ in range(10):
+        resp = httpx.get(url, params=params, headers={"Authorization": f"Bearer {access_token}"}, timeout=20)
+        resp.raise_for_status()
+        found = resp.json()
+        out += [read_template(r) for r in found.get("data") or [] if r.get("status") == "APPROVED"]
+        after = ((found.get("paging") or {}).get("cursors") or {}).get("after")
+        if not after or not (found.get("paging") or {}).get("next"):
+            break
+        params = {**params, "after": after}                 # never the ready-made address: it carries the token
+    return sorted(out, key=lambda t: (t["name"] or "", t["language"] or ""))

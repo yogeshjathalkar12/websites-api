@@ -52,7 +52,7 @@ from . import key_vault
 from . import flow_engine
 from . import inbox
 from . import template_media
-from .providers import get_provider
+from .providers import get_provider, list_templates
 from .warmup import todays_allowed_volume
 from .security import signature_matches, META_APP_SECRET, META_WEBHOOK_VERIFY_TOKEN
 
@@ -140,6 +140,16 @@ def save_app_secret(account_id: str, payload: dict = Body(...), user_id: str = D
 @router.get("/webhook-info", dependencies=[Depends(pro_required)])
 def webhook_info():
     return {'path': '/webhook', 'verify_token': META_WEBHOOK_VERIFY_TOKEN or ''}
+
+
+@router.get("/accounts/{account_id}/templates", dependencies=[Depends(pro_required)])
+def approved_templates(account_id: str, user_id: str = Depends(get_current_user)):
+    """The number's approved message templates, read from Meta, so that nobody has to type a name exactly. Only what the forms need."""
+    account = _own_account(account_id, user_id)
+    try:
+        return {'templates': list_templates(account['waba_id'], key_vault.decrypt_key(account['encrypted_access_token']))}
+    except Exception as err:
+        raise HTTPException(status_code=502, detail=f"Meta did not give the list of templates: {_meta_error_text(err)}")
 
 
 def _wa_phone(raw, country_code: str = '91') -> str | None:
@@ -391,7 +401,7 @@ def _ensure_broadcast_audience(broadcast: dict) -> bool:
     return bool(rows)
 
 
-def _send_broadcast_batch(broadcast_id: str) -> dict:
+def _send_broadcast_batch(broadcast_id: str, resume: bool = False) -> dict:
     if not _try_acquire_lock('whatsapp_broadcasts', broadcast_id):
         return {'skipped': 'locked_by_another_run'}
     try:
@@ -402,6 +412,8 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
 
         if broadcast['status'] == 'done':
             return {'skipped': 'already_done'}
+        if broadcast['status'] == 'paused' and not resume:
+            return {'skipped': 'paused'}
         if not _within_local_hours(account, datetime.now(timezone.utc)):
             return {'skipped': 'outside_business_hours'}
 
@@ -469,7 +481,7 @@ def trigger_broadcast(broadcast_id: str, user_id: str = Depends(get_current_user
         raise HTTPException(status_code=404, detail="Broadcast not found.")
     if broadcast['whatsapp_accounts']['owner_id'] != user_id:
         raise HTTPException(status_code=403, detail="You don't own this broadcast's account.")
-    out = _send_broadcast_batch(broadcast_id)
+    out = _send_broadcast_batch(broadcast_id, resume=True)       # a person pressed Send: a paused one goes on
     if out.get('skipped') in ('no_recipients', 'media_problem'):
         raise HTTPException(status_code=400, detail=out['detail'])
     return out
@@ -717,7 +729,8 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
 
         try:
             provider = _decrypted_provider(account)
-            message_id = provider.send_template(contact['phone'], step['template_name'], step.get('template_language', 'en_US'), [],
+            message_id = provider.send_template(contact['phone'], step['template_name'], step.get('template_language', 'en_US'),
+                                                [contact.get('first_name') or 'there'] if step.get('uses_name') else [],
                                                 **_template_extra(provider, account, step.get('header_media')))
         except Exception as err:
             failed += 1
