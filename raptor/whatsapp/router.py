@@ -137,6 +137,19 @@ def save_app_secret(account_id: str, payload: dict = Body(...), user_id: str = D
     return {'saved': True}
 
 
+@router.post("/accounts/{account_id}/access-token", dependencies=[Depends(pro_required)])
+def save_access_token(account_id: str, payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """A new access token for a connected number whose old one stopped working. Its chats, broadcasts and sequences stay. Meta is asked first, so a token
+    that cannot use this number never replaces one that can."""
+    account = _own_account(account_id, user_id)
+    token = str(payload.get('access_token') or '').strip()
+    if len(token) < 20 or re.search(r'\s', token):
+        raise HTTPException(status_code=400, detail="Paste the whole access token from Meta, without spaces.")
+    _prove_number(account['phone_number_id'], token)
+    supabase.table('whatsapp_accounts').update({'encrypted_access_token': key_vault.encrypt_key(token)}).eq('id', account_id).eq('owner_id', user_id).execute()
+    return {'saved': True}
+
+
 @router.get("/webhook-info", dependencies=[Depends(pro_required)])
 def webhook_info():
     return {'path': '/webhook', 'verify_token': META_WEBHOOK_VERIFY_TOKEN or ''}
@@ -516,6 +529,15 @@ def _within_local_hours(account: dict, now: datetime) -> bool:
     return account['business_hours_start'] <= local_hour <= account['business_hours_end']
 
 
+# The refusals people really meet, in words that say what to do. Anything else is shown as Meta wrote it.
+_META_WORDS = {
+    '190': "Meta no longer accepts the access token of this WhatsApp number. Open WhatsApp > Connection and paste a new permanent token.",
+    '131047': "This person has not written to you in the last 24 hours, so WhatsApp allows only an approved template. Choose a template under What to send.",
+    '131030': "This is still a test number at Meta: it can only write to phones on its list of allowed numbers. Add the phone there, or finish the set-up of your own number.",
+    '131026': "WhatsApp could not deliver to this number. Check it: it may not be on WhatsApp.",
+}
+
+
 def _meta_error_text(err: Exception) -> str:
     """The reason Meta gave (for example "(#131030) Recipient phone number not in allowed list"), not just "Bad Request"."""
     response = getattr(err, 'response', None)
@@ -524,10 +546,14 @@ def _meta_error_text(err: Exception) -> str:
             detail = response.json().get('error', {})
             message = detail.get('message') or ''
             code = detail.get('code')
+            if str(code) in _META_WORDS:
+                return _META_WORDS[str(code)]
             if message:
                 return (f"(#{code}) {message}" if code else message)[:300]
         except Exception:
             pass
+        if response.status_code == 401:
+            return _META_WORDS['190']
         return f"WhatsApp refused the message (HTTP {response.status_code})."
     return str(err)[:300] or err.__class__.__name__
 
@@ -860,7 +886,7 @@ def send_manual_reply(payload: dict = Body(...), user_id: str = Depends(get_curr
         provider = _decrypted_provider(account)
         message_id = provider.send_text(phone, text)
     except Exception as err:
-        raise HTTPException(status_code=400, detail=f"Meta rejected this message — the 24-hour reply window may have closed. ({err})")
+        raise HTTPException(status_code=400, detail=_meta_error_text(err))
 
     crm_contact_id = _crm_contact_id_for(account_id, phone)
     conversation_id = _touch_conversation(account_id, phone, 'outbound', text, crm_contact_id, agent_id=user_id)
@@ -916,6 +942,8 @@ def send_message_now(payload: dict = Body(...), user_id: str = Depends(get_curre
         raise HTTPException(status_code=400, detail="Choose which WhatsApp number to send from.")
     if not 8 <= len(phone) <= 15:
         raise HTTPException(status_code=400, detail="Enter the phone number with its country code, for example 919876543210.")
+    if phone.startswith('91') and len(phone) != 12:
+        raise HTTPException(status_code=400, detail=f"An Indian number has 10 digits after 91. This one has {len(phone) - 2}.")
     if bool(text) == bool(template):
         raise HTTPException(status_code=400, detail="Send either a text message or an approved template, not both and not neither.")
     if text and len(text) > 4096:
@@ -948,8 +976,9 @@ def send_message_now(payload: dict = Body(...), user_id: str = Depends(get_curre
         raise HTTPException(status_code=400, detail=str(err))
     except Exception as err:
         if template:
-            raise HTTPException(status_code=400, detail=f"Meta did not accept the template. Check its name, language, number of variables and its picture, video or document against WhatsApp Manager, and that it is approved. ({str(err)[:200]})")
-        raise HTTPException(status_code=400, detail=f"Meta did not accept this message. A free text can only be sent within 24 hours of the person's last message: use an approved template instead. ({str(err)[:200]})")
+            why = _meta_error_text(err)
+            raise HTTPException(status_code=400, detail=why if why in _META_WORDS.values() else f"Meta did not accept the template. Check its name, language, number of variables and its picture, video or document against WhatsApp Manager, and that it is approved. Meta says: {why}")
+        raise HTTPException(status_code=400, detail=_meta_error_text(err))
 
     shown = f"[Template: {name}] " + ", ".join(params) if template else text
     if extra:

@@ -1,5 +1,6 @@
 """tests/test_whatsapp_send_now.py: "deliver this one WhatsApp message now" (raptor/whatsapp/router.py, send_message_now).
 No network and no database: the same in-memory Supabase as the CRM dispatch tests, and a fake Meta."""
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -90,10 +91,12 @@ def test_a_person_who_opted_out_is_never_messaged(env):
 
 
 def test_meta_refusing_a_text_explains_the_24_hour_rule_and_a_template_the_checks_to_make(env):
-    env.meta.fail = RuntimeError('(#131047) Re-engagement message')
+    request = httpx.Request('POST', 'https://graph.facebook.com/x')
+    env.meta.fail = httpx.HTTPStatusError('refused', request=request, response=httpx.Response(400, request=request, json={'error': {'code': 131047, 'message': 'Re-engagement message'}}))
     with pytest.raises(HTTPException) as err:
         send(text='hi')
     assert '24 hours' in err.value.detail and 'template' in err.value.detail
+    env.meta.fail = RuntimeError('(#132001) Template name does not exist')
     with pytest.raises(HTTPException) as err:
         send(template={'name': 'order_ready', 'language': 'en_US', 'params': []})
     assert 'approved' in err.value.detail and 'language' in err.value.detail

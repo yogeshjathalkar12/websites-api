@@ -292,3 +292,52 @@ def test_suggest_reads_the_chat_and_falls_back(env, monkeypatch):
     assert 'THEM: How much for 5 buckets?' in asked['prompt'] and 'US: Call me for prices' in asked['prompt'] and not env.meta.sent
     with pytest.raises(HTTPException):
         wa.suggest_answer({'conversation_id': 'c1'}, 'stranger')
+
+
+def refused(status, code=None):
+    import httpx
+    body = {'error': {'message': 'Session has expired', 'code': code}} if code else {}
+    return httpx.HTTPStatusError('Client error', request=httpx.Request('POST', 'https://graph.facebook.com/x'), response=httpx.Response(status, json=body))
+
+
+@pytest.mark.parametrize('status,code,words', [(401, 190, 'access token'), (401, None, 'access token'), (400, 131047, '24 hours'), (400, 131030, 'test number'), (400, 99, '(#99) Session has expired')])
+def test_a_refusal_by_meta_is_given_its_own_reason(status, code, words):
+    said = wa._meta_error_text(refused(status, code))
+    assert words in said
+    assert code == 131047 or '24 hours' not in said
+
+
+class Accounts:
+    """whatsapp_accounts with one row, and what was written to it."""
+    def __init__(self):
+        self.saved = []
+
+    def table(self, name):
+        db = self
+
+        class Q:
+            def select(self, *a): return self
+            def eq(self, *a): return self
+            def limit(self, n): return self
+            def update(self, values): db.saved.append(values); return self
+            def execute(self): return Result([{'id': 'a1', 'owner_id': 'u1', 'phone_number_id': '123'}])
+        return Q()
+
+
+def test_a_new_token_is_saved_only_when_meta_accepts_it(monkeypatch):
+    db = Accounts()
+    monkeypatch.setattr(wa, 'supabase', db)
+    monkeypatch.setattr(wa.key_vault, 'encrypt_key', lambda t: 'sealed')
+    asked = []
+    monkeypatch.setattr(wa, '_prove_number', lambda number, token: asked.append((number, token)))
+    token = 'x' * 40
+    assert wa.save_access_token('a1', {'access_token': f' {token} '}, user_id='u1') == {'saved': True}
+    assert asked == [('123', token)] and db.saved == [{'encrypted_access_token': 'sealed'}]
+
+    def no(number, token):
+        raise HTTPException(status_code=400, detail='no')
+    monkeypatch.setattr(wa, '_prove_number', no)
+    for user, given in (('u1', token), ('u2', token), ('u1', 'short')):
+        with pytest.raises(HTTPException):
+            wa.save_access_token('a1', {'access_token': given}, user_id=user)
+    assert len(db.saved) == 1

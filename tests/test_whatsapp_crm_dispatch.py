@@ -200,13 +200,15 @@ def test_metas_own_reason_is_shown_when_it_refuses(env):
     result, provider = run(env, FakeProvider(fail=err))
     assert result['failed'] == 1
     row = env.row('d1')
-    assert row['status'] == 'failed' and row['error'] == '(#131030) Recipient phone number not in allowed list'
+    assert row['status'] == 'failed' and 'list of allowed numbers' in row['error']
 
 
 def test_a_refusal_with_no_explanation_still_says_what_happened(env):
     err = http_error(401, {})
     run(env, FakeProvider(fail=err))
-    assert 'HTTP 401' in env.row('d1')['error']
+    assert 'access token' in env.row('d1')['error']
+    row = wa._meta_error_text(http_error(418, {}))
+    assert 'HTTP 418' in row
 
 
 def test_a_temporary_problem_is_retried_not_failed(env):
