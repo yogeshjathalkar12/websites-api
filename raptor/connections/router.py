@@ -395,7 +395,9 @@ def connect(body: ConnectBody, user_id: str = Depends(get_current_user)):
     if connector.auth == "oauth":
         raise HTTPException(status_code=400, detail="This one connects by signing in. Use the sign-in button.")
     inputs = {k: (v.strip() if isinstance(v, str) else v) for k, v in (body.inputs or {}).items()}
-    for f in connector.fields:
+    for f in connector.form_fields():
+        if f.options and not str(inputs.get(f.name) or "").strip():
+            inputs[f.name] = f.options[0]["value"]          # the form shows its first choice as chosen: take it at its word
         if f.required and not str(inputs.get(f.name) or "").strip():
             raise HTTPException(status_code=400, detail=f"{f.label} is required.")
     try:
@@ -463,6 +465,36 @@ class ReplyBody(BaseModel):
     text: str
 
 
+class NewsFitItem(BaseModel):
+    id: str
+    score: int
+    why: str = ""
+
+
+class NewsFitBody(BaseModel):
+    profile: str
+    items: list[NewsFitItem]
+
+
+@router.post("/news/fit")
+def save_news_fit(body: NewsFitBody, user_id: str = Depends(get_current_user)):
+    """How well headlines fit the company, worked out on a teammate's PC from the company profile, so the web app and the other PCs show the same.
+    Only ever adds `fit` to headlines of the person's own organization; the headline itself cannot be changed this way."""
+    org_id, _ = _org(user_id)
+    wanted = {i.id: i for i in body.items[:100]}
+    if not wanted:
+        return {"saved": 0}
+    try:
+        rows = _db().table("signals").select("id,entity").eq("owner_id", org_id).eq("name", "news").in_("id", list(wanted)).execute().data or []
+    except Exception:
+        raise HTTPException(status_code=400, detail="Those headlines could not be found.")
+    for row in rows:
+        item = wanted[row["id"]]
+        fit = {"s": max(0, min(100, item.score)), "why": item.why[:120], "p": body.profile[:20]}
+        _db().table("signals").update({"entity": {**(row.get("entity") or {}), "fit": fit}}).eq("id", row["id"]).eq("owner_id", org_id).execute()
+    return {"saved": len(rows)}
+
+
 @router.post("/{connection_id}/reply")
 def reply(connection_id: str, body: ReplyBody, user_id: str = Depends(get_current_user)):
     org_id = _manager(user_id)
@@ -506,7 +538,7 @@ class DraftBody(BaseModel):
 
 DRAFT_LIMIT, DRAFT_WINDOW = 30, 600
 _draft_buckets: dict = {}
-_PLATFORM = {"youtube_account": "youtube", "youtube_public": "youtube", "meta_page": "facebook", "meta_instagram": "instagram"}
+_PLATFORM = {"youtube_account": "youtube", "youtube_public": "youtube", "meta_page": "facebook", "meta_instagram": "instagram", "instagram_public": "instagram"}
 
 
 @router.post("/{connection_id}/draft-reply")
@@ -588,9 +620,10 @@ def sync_now(connection_id: str, user_id: str = Depends(get_current_user)):
     if not connector.syncable:
         return {"signals": 0}
     last = _as_time(connection.get("last_sync_at"))
-    if last and (_now() - last).total_seconds() < connector.min_sync_interval:
-        wait = int(connector.min_sync_interval - (_now() - last).total_seconds())
-        raise HTTPException(status_code=429, detail=f"Already refreshed a moment ago. Try again in {max(1, wait // 60)} min.")
+    every = connector.interval_for(connection)
+    if last and (_now() - last).total_seconds() < every:
+        wait = max(1, int(every - (_now() - last).total_seconds()) // 60)
+        raise HTTPException(status_code=429, detail=f"Already refreshed. Try again in {wait // 60} h." if wait >= 120 else f"Already refreshed a moment ago. Try again in {wait} min.")
     return {"signals": _run_sync(connection)}
 
 
@@ -639,7 +672,7 @@ def tick():
         if not connector or not connector.syncable:
             continue
         last = _as_time(row.get("last_sync_at"))
-        if last and last > cutoff:
+        if last and (last > cutoff or (_now() - last).total_seconds() < connector.interval_for(row) - 600):
             continue
         try:
             _run_sync(row)

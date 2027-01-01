@@ -275,6 +275,69 @@ def test_a_wrong_google_key_or_unknown_business_is_explained(world, web):
             connect('google_reviews', inputs)
 
 
+@pytest.fixture
+def our_key(monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLACES_API_KEY', 'AIzaKEYKEYKEYKEYKEYKEY')
+    reviews._used.update(day='', n=0)
+    reviews._seen.clear()
+
+
+def test_reviews_need_only_the_company_name_once_raptor_has_a_key(world, web, our_key):
+    _places(web)
+    fields = {f['name']: f for f in reviews.GoogleReviews().describe()['fields']}
+    assert fields['place']['required'] and not fields['api_key']['required']
+    created = connect('google_reviews', {'place': 'Acme Interiors Pune'})
+    assert created['status'] == 'connected' and created['config']['shared_key'] is True
+    assert len(signals_named(world, 'review')) == 2
+    assert len([c for c in web.calls if c['method'] == 'GET']) == 1                       # read once, not twice
+    assert 'AIzaKEY' not in vault.decrypt_secret(world.tables['connection_secrets'][0]['encrypted_secret'])
+    with pytest.raises(HTTPException) as err:
+        conn_router.sync_now(created['id'], user_id='owner')
+    assert err.value.status_code == 429 and (' 23 h' in err.value.detail or ' 24 h' in err.value.detail)
+
+
+def test_without_raptors_key_the_customers_key_is_still_needed(world, web, monkeypatch):
+    monkeypatch.delenv('GOOGLE_PLACES_API_KEY', raising=False)
+    assert all(f['required'] for f in reviews.GoogleReviews().describe()['fields'])
+    with pytest.raises(HTTPException) as err:
+        connect('google_reviews', {'place': 'Acme Interiors Pune'})
+    assert err.value.status_code == 400
+
+
+def test_the_daily_limit_protects_our_bill_and_never_breaks_a_connection(world, web, our_key, monkeypatch):
+    _places(web)
+    monkeypatch.setenv('PLACES_CHECKS_PER_DAY', '1')
+    created = connect('google_reviews', {'place': 'Acme Interiors Pune'})
+    with pytest.raises(HTTPException) as err:
+        connect('google_reviews', {'place': 'Another One'})
+    assert 'tomorrow' in err.value.detail
+    row = next(r for r in world.tables['connections'] if r['id'] == created['id'])
+    assert conn_router._run_sync(row) == 0
+    assert row['status'] == 'connected' and not row['last_error']
+    own = connect('google_reviews', {'place': 'ChIJabcdefghijk', 'api_key': 'AIzaKEYKEYKEYKEYKEYKEY'})
+    assert own['config']['shared_key'] is False and reviews.GoogleReviews().interval_for(own) == 3600
+
+
+def test_a_fault_of_our_key_is_not_blamed_on_the_customer(world, web, our_key, monkeypatch):
+    _places(web)
+    monkeypatch.setenv('GOOGLE_PLACES_API_KEY', 'AIzaBROKENBROKENBROKEN')
+    with pytest.raises(HTTPException) as err:
+        connect('google_reviews', {'place': 'Acme Interiors Pune'})
+    assert 'Raptor’s side' in err.value.detail or "Raptor's side" in err.value.detail
+
+
+def test_google_maps_links_are_read(web):
+    web.on('GET', 'https://maps.app.goo.gl/abc', lambda url, **kw: StreamResponse(302, headers={'location': 'https://www.google.com/maps/place/Acme+Interiors+%26+Co/@18.5,73.8,17z/data=!x'}))
+    web.on('GET', 'https://maps.app.goo.gl/bad', lambda url, **kw: StreamResponse(302, headers={'location': 'https://evil.test/maps/place/X/'}))
+    for given, name in {'Acme Interiors, Pune': 'Acme Interiors, Pune', 'https://maps.app.goo.gl/abc': 'Acme Interiors & Co', 'maps.app.goo.gl/abc': 'Acme Interiors & Co',
+                        'https://www.google.co.in/maps/place/Blue+Cafe/@1,2': 'Blue Cafe', 'https://www.google.com/maps/search/?api=1&query=Blue%20Cafe': 'Blue Cafe',
+                        'https://www.google.com/maps/search/?api=1&query=x&query_place_id=ChIJabcdefghijkl': 'ChIJabcdefghijkl'}.items():
+        assert reviews.from_link(given) == name
+    for bad in ('https://maps.app.goo.gl/bad', 'https://evil.test/maps/place/X/', 'https://google.com.evil.test/maps/place/X/', 'https://internal.test/x'):
+        with pytest.raises(ConnectorError):
+            reviews.from_link(bad)
+
+
 # ───────────────────────── payments and webhooks ─────────────────────────
 
 def _sign_rzp(secret, body):
@@ -748,3 +811,26 @@ def test_every_new_channel_is_listed_with_its_tab_setup_steps_and_what_it_can_do
     assert [a['name'] for a in listed['slack']['actions']] == ['test_alert'] and listed['sms_twilio']['actions'] == []
     assert listed['razorpay']['inbound'] and not listed['razorpay']['syncable'] and listed['telegram']['inbound'] and listed['ga4']['syncable']
     assert all(set(p['fields'][i].keys()) >= {'name', 'label', 'secret', 'required'} for p in listed.values() for i in range(len(p['fields'])))
+
+
+def test_the_choice_the_form_shows_is_taken_when_it_was_not_sent(world, web):
+    web.on('GET', 'https://news.google.com/rss/search', lambda url, **kw: StreamResponse(200, RSS))
+    assert connect('news_feed', {'value': 'Acme Ltd'})['label'] == 'Acme Ltd'
+    with pytest.raises(HTTPException) as err:
+        connect('news_feed', {'kind': 'keyword', 'value': ' '})
+    assert 'Word, company or address' in err.value.detail
+
+
+def test_how_well_headlines_fit_is_saved_only_for_ones_own_news(world, web):
+    web.on('GET', 'https://news.google.com/rss/search', lambda url, **kw: StreamResponse(200, RSS))
+    connect('news_feed', {'kind': 'keyword', 'value': 'Acme Ltd'})
+    mine = signals_named(world, 'news')
+    for i, r in enumerate(mine):
+        r['id'] = f's{i}'
+    other = {**mine[0], 'id': 'theirs', 'owner_id': 'another-org', 'entity': {'url': 'x'}}
+    world.tables['signals'].append(other)
+    items = [conn_router.NewsFitItem(id=i, score=s, why='Close to what you do') for i, s in (('s0', 140), ('s1', 7), ('theirs', 90))]
+    assert conn_router.save_news_fit(conn_router.NewsFitBody(profile='abc', items=items), user_id=mine[0]['owner_id']) == {'saved': 2}
+    rows = {r['id']: r['entity'] for r in world.tables['signals']}
+    assert rows['s0']['fit'] == {'s': 100, 'why': 'Close to what you do', 'p': 'abc'} and rows['s0']['url'].startswith('https://news.test')
+    assert rows['s1']['fit']['s'] == 7 and 'fit' not in rows['theirs']

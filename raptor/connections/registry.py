@@ -100,6 +100,14 @@ class Connector:
         import os
         return all(os.environ.get(name) for name in self.server_env)
 
+    def interval_for(self, connection: dict) -> int:
+        """How often THIS connection may be read (seconds). Longer where it runs on our key instead of the customer's own."""
+        return self.min_sync_interval
+
+    def form_fields(self) -> list:
+        """The inputs of the form as they are right now: a key can be optional once the server has one of its own."""
+        return self.fields
+
     def allowed_for(self, org_id: str) -> bool:
         """Whether this organization may use the connector. Always yes unless a connector limits itself to approved test accounts."""
         return True
@@ -148,7 +156,7 @@ class Connector:
             "channel": self.channel or self.provider, "auth": self.auth, "can_reply": self.can_reply, "inbound": self.inbound,
             "syncable": self.syncable, "help": list(self.help), "settings": list(self.settings),
             "available": self.available(), "unavailable_note": self.unavailable_note, "restricted": False, "min_sync_interval": self.min_sync_interval,
-            "fields": [f.__dict__ for f in self.fields], "extra": self.extra,
+            "fields": [f.__dict__ for f in self.form_fields()], "extra": self.extra,
             "actions": [{"name": a.name, "label": a.label, "description": a.description, "fields": [f.__dict__ for f in a.fields]} for a in self.actions],
         }
 
@@ -167,6 +175,6 @@ def get(provider: str) -> Optional[Connector]:
 
 def load_all() -> dict:
     """Imports every connector module (each registers itself). Kept in one place so adding a channel is one line here."""
-    from . import youtube, youtube_account  # noqa: F401
-    from . import ga4, reviews, rss, alerts, sms, webhooks, meta  # noqa: F401
+    from . import youtube, youtube_account, instagram_public  # noqa: F401
+    from . import ga4, reviews, rss, alerts, sms, webhooks, meta, hubspot  # noqa: F401
     return REGISTRY

@@ -460,7 +460,7 @@ class MetaLeads(_MetaBase):
 class MetaInstagram(_MetaBase):
     provider = "meta_instagram"
     channel = "instagram"
-    title = "Instagram"
+    title = "Instagram (sign in)"
     description = "Your Instagram followers and posts, and the direct messages and comments people send you."
     category = "channel"
     can_reply = True
