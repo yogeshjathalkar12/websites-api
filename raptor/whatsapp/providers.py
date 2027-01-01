@@ -39,6 +39,7 @@ GRAPH_API_VERSION = "v21.0"
 class MetaCloudProvider:
     def __init__(self, phone_number_id: str, access_token: str):
         self.base_url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{phone_number_id}/messages"
+        self._media_url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{phone_number_id}/media"
         self._headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
 
     def _post(self, body: dict) -> str:
@@ -46,7 +47,18 @@ class MetaCloudProvider:
         resp.raise_for_status()
         return resp.json()["messages"][0]["id"]
 
-    def send_template(self, to: str, template_name: str, language_code: str, params: list) -> str:
+    def upload_media(self, name: str, mime: str, body: bytes) -> str:
+        """Hands Meta a file once; the id it gives back can be sent any number of times for 30 days."""
+        resp = httpx.post(self._media_url, headers={"Authorization": self._headers["Authorization"]},
+                          data={"messaging_product": "whatsapp", "type": mime}, files={"file": (name, body, mime)}, timeout=60)
+        resp.raise_for_status()
+        return resp.json()["id"]
+
+    def send_template(self, to: str, template_name: str, language_code: str, params: list, header: dict = None) -> str:
+        """header: the picture, video or document part (template_media.header) for a template that starts with one."""
+        components = [header] if header else []
+        if params:
+            components.append({"type": "body", "parameters": [{"type": "text", "text": p} for p in params]})
         body = {
             "messaging_product": "whatsapp",
             "to": to,
@@ -54,7 +66,7 @@ class MetaCloudProvider:
             "template": {
                 "name": template_name,
                 "language": {"code": language_code},
-                "components": [{"type": "body", "parameters": [{"type": "text", "text": p} for p in params]}] if params else [],
+                "components": components,
             },
         }
         return self._post(body)

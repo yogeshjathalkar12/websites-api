@@ -51,6 +51,7 @@ from raptor.utility.paging import all_rows
 from . import key_vault
 from . import flow_engine
 from . import inbox
+from . import template_media
 from .providers import get_provider
 from .warmup import todays_allowed_volume
 from .security import signature_matches, META_APP_SECRET, META_WEBHOOK_VERIFY_TOKEN
@@ -362,6 +363,11 @@ def _log_interaction(crm_contact_id: str | None, direction: str, content: str) -
         print(f"Failed to log CRM interaction for contact {crm_contact_id}: {err}")
 
 
+def _template_extra(provider, account: dict, media, folder: str = None) -> dict:
+    """What a template with a picture, video or document needs besides its words: {} for a template without one. Raises MediaProblem."""
+    return {'header': template_media.header(supabase, provider, account, media, folder, _meta_error_text)} if media else {}
+
+
 # ---------------------------------------------------------------------------
 # Broadcasts
 # ---------------------------------------------------------------------------
@@ -418,8 +424,12 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
             supabase.table('whatsapp_broadcasts').update({'status': 'done'}).eq('id', broadcast_id).execute()
             return {'skipped': 'no_pending_recipients', 'marked_done': True}
 
-        supabase.table('whatsapp_broadcasts').update({'status': 'sending'}).eq('id', broadcast_id).execute()
         provider = _decrypted_provider(account)
+        try:                                      # before anybody is sent anything: without its file Meta would refuse every single message
+            extra = _template_extra(provider, account, broadcast.get('header_media'))
+        except template_media.MediaProblem as err:
+            return {'skipped': 'media_problem', 'detail': str(err)}
+        supabase.table('whatsapp_broadcasts').update({'status': 'sending'}).eq('id', broadcast_id).execute()
 
         sent, failed, skipped = 0, 0, 0
         for recipient in recipients:
@@ -435,7 +445,7 @@ def _send_broadcast_batch(broadcast_id: str) -> dict:
                 continue
             try:
                 params = [contact.get('first_name') or 'there'] if broadcast.get('template_params_use_name') else []
-                message_id = provider.send_template(contact['phone'], broadcast['template_name'], broadcast.get('template_language', 'en_US'), params)
+                message_id = provider.send_template(contact['phone'], broadcast['template_name'], broadcast.get('template_language', 'en_US'), params, **extra)
                 supabase.table('whatsapp_broadcast_recipients').update({'status': 'sent', 'provider_message_id': message_id, 'sent_at': datetime.now(timezone.utc).isoformat()}).eq('id', recipient['id']).execute()
                 preview = f"[Broadcast] {broadcast['template_name']}"
                 conversation_id = _touch_conversation(account['id'], contact['phone'], 'outbound', preview, contact.get('crm_contact_id'))
@@ -460,7 +470,7 @@ def trigger_broadcast(broadcast_id: str, user_id: str = Depends(get_current_user
     if broadcast['whatsapp_accounts']['owner_id'] != user_id:
         raise HTTPException(status_code=403, detail="You don't own this broadcast's account.")
     out = _send_broadcast_batch(broadcast_id)
-    if out.get('skipped') == 'no_recipients':
+    if out.get('skipped') in ('no_recipients', 'media_problem'):
         raise HTTPException(status_code=400, detail=out['detail'])
     return out
 
@@ -575,9 +585,10 @@ def _dispatch_crm_whatsapp(owner_id: str, provider_for=None, now: datetime = Non
 
         try:
             provider = provider_for(account)
-            message_id = provider.send_template(row['to_phone'], row['template_name'], row.get('template_language') or 'en_US', row.get('params') or [])
+            message_id = provider.send_template(row['to_phone'], row['template_name'], row.get('template_language') or 'en_US', row.get('params') or [],
+                                                **_template_extra(provider, account, row.get('header_media')))
         except Exception as err:
-            if _is_temporary(err) and (row.get('attempts') or 0) + 1 < CRM_MAX_ATTEMPTS:
+            if (err.again if isinstance(err, template_media.MediaProblem) else _is_temporary(err)) and (row.get('attempts') or 0) + 1 < CRM_MAX_ATTEMPTS:
                 note('A temporary problem stopped this message; it will be tried again.', status='pending')
                 result['waiting'] += 1
             else:
@@ -700,12 +711,13 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
 
         try:
             provider = _decrypted_provider(account)
-            message_id = provider.send_template(contact['phone'], step['template_name'], step.get('template_language', 'en_US'), [])
+            message_id = provider.send_template(contact['phone'], step['template_name'], step.get('template_language', 'en_US'), [],
+                                                **_template_extra(provider, account, step.get('header_media')))
         except Exception as err:
             failed += 1
             print(f"Sequence step failed for {contact['phone']}: {err}")
             response = getattr(err, 'response', None)
-            refused = response is not None and 400 <= response.status_code < 500 and response.status_code != 429
+            refused = (response is not None and 400 <= response.status_code < 500 and response.status_code != 429) or (isinstance(err, template_media.MediaProblem) and not err.again)
             if refused:                 # Meta will not take this one, so trying again only hurts the number
                 change(enrollment['id'], {'current_step': step_index, 'status': 'stopped'})
             else:
@@ -872,7 +884,8 @@ def send_message_now(payload: dict = Body(...), user_id: str = Depends(get_curre
 
     Body: {"account_id", "phone", "text"}                                  free text: Meta only allows it if that person wrote to you
                                                                            in the last 24 hours
-       or {"account_id", "phone", "template": {"name", "language", "params": [...]}}   an approved template: works at any time
+       or {"account_id", "phone", "template": {"name", "language", "params": [...], "media": {...}}}   an approved template: works at any time
+                                                                           (media: the picture, video or PDF it starts with, uploaded before)
 
     This is the "I want it delivered now" path: nothing is queued and nothing waits for the tick. Opt-outs are still respected (a person who
     wrote STOP is never messaged), and a person may send up to SEND_NOW_LIMIT of these per SEND_NOW_WINDOW seconds."""
@@ -910,13 +923,18 @@ def send_message_now(payload: dict = Body(...), user_id: str = Depends(get_curre
 
     try:
         provider = _decrypted_provider(account)
-        message_id = provider.send_template(phone, name, language, params) if template else provider.send_text(phone, text)
+        extra = _template_extra(provider, account, template.get('media'), folder=user_id) if template else {}
+        message_id = provider.send_template(phone, name, language, params, **extra) if template else provider.send_text(phone, text)
+    except template_media.MediaProblem as err:
+        raise HTTPException(status_code=400, detail=str(err))
     except Exception as err:
         if template:
-            raise HTTPException(status_code=400, detail=f"Meta did not accept the template. Check its name, language and number of variables against WhatsApp Manager, and that it is approved. ({str(err)[:200]})")
+            raise HTTPException(status_code=400, detail=f"Meta did not accept the template. Check its name, language, number of variables and its picture, video or document against WhatsApp Manager, and that it is approved. ({str(err)[:200]})")
         raise HTTPException(status_code=400, detail=f"Meta did not accept this message. A free text can only be sent within 24 hours of the person's last message: use an approved template instead. ({str(err)[:200]})")
 
     shown = f"[Template: {name}] " + ", ".join(params) if template else text
+    if extra:
+        shown = f"{shown.rstrip()} (with a {template_media.WORDS[template['media']['kind']]})"
     crm_contact_id = _crm_contact_id_for(account_id, phone)
     conversation_id = _touch_conversation(account_id, phone, 'outbound', shown, crm_contact_id, agent_id=user_id)
     supabase.table('whatsapp_events').insert({
