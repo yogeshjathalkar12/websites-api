@@ -108,6 +108,12 @@ def step_email() -> dict:
     return email.tick()
 
 
+def step_email_pc_off() -> dict:
+    """Answers and waiting emails of people whose PC is off and who asked for that (raptor/email/away.py)."""
+    from raptor.email import away
+    return away.run()
+
+
 def _sequences_ready() -> bool:
     """The email sequences, triggers and follow-ups run from here only once 2027-01-05_a_mixed_sequences.sql is in: that file first pauses the ones that had
     been stuck for days, so that nobody is emailed out of the blue."""
@@ -170,7 +176,7 @@ def step_push() -> dict:
 
 # Order matters a little: what people are waiting on right now first, housekeeping last.
 STEPS = [
-    ('push', step_push), ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email', step_email), ('email_triggers', step_email_triggers),
+    ('push', step_push), ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email_pc_off', step_email_pc_off), ('email', step_email), ('email_triggers', step_email_triggers),
     ('email_sequences', step_email_sequences), ('email_followups', step_email_followups), ('ab_tests', step_ab_tests), ('whatsapp', step_whatsapp), ('sms', step_sms),
     ('relay_files', step_relay_files), ('mail_health', step_mail_health), ('red_alert', step_red_alert),
 ]

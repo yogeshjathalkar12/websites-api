@@ -249,7 +249,9 @@ def _gateway_call(path: str, payload: dict) -> dict:
         res = requests.post(base + path, data=json.dumps(payload), timeout=SMTP_TIMEOUT_SECONDS + 25,
                             headers={'Content-Type': 'application/json', 'X-Gateway-Secret': os.environ.get('MAIL_GATEWAY_SECRET', '').strip()})
     except requests.RequestException as err:
-        raise ProviderUnavailable(f"The mail gateway could not be reached ({err.__class__.__name__}).") from err
+        lost = ProviderUnavailable(f"The mail gateway could not be reached ({err.__class__.__name__}).")
+        lost.maybe_sent = not isinstance(err, requests.ConnectTimeout)          # the answer got lost, perhaps not the email
+        raise lost from err
     if res.status_code == 401:
         raise ProviderUnavailable("The mail gateway refused this server (its secret does not match). Check MAIL_GATEWAY_SECRET.")
     try:
@@ -444,12 +446,17 @@ class SmtpProvider(EmailProvider):
         for file_name, mime, data in parts:
             main, _, sub = mime.partition('/')
             msg.add_attachment(data, maintype=main, subtype=sub, filename=file_name)
+        return self.send_message(from_email, to, msg)
 
+    def send_message(self, from_email: str, to: str, msg: EmailMessage) -> str:
+        """Sends a finished message. An error that may have come AFTER the server took the email carries `maybe_sent = True`."""
         if gateway_configured():
             target = self._gateway_target()
             answer = _gateway_call('/send', {**target, 'from': from_email, 'to': [to], 'message': msg.as_string()})
             if not answer.get('ok'):
-                raise _gateway_failure(answer, target['host'], target['port'])
+                failure = _gateway_failure(answer, target['host'], target['port'])
+                failure.maybe_sent = answer.get('stage') == 'data' and not int(answer.get('code') or 0)
+                raise failure
             return msg['Message-ID']
 
         server = self._connect()
@@ -460,8 +467,10 @@ class SmtpProvider(EmailProvider):
             if _looks_rate_limited(err.smtp_code, detail):
                 raise ProviderRateLimited(f"{err.smtp_code} {detail}") from err
             raise RuntimeError(f"Mail server refused the message: {err.smtp_code} {detail}") from err
-        except smtplib.SMTPException as err:
-            raise RuntimeError(f"Mail server error: {err}") from err
+        except (smtplib.SMTPException, OSError) as err:
+            lost = RuntimeError(f"Mail server error: {err}")
+            lost.maybe_sent = isinstance(err, (smtplib.SMTPServerDisconnected, OSError)) and not isinstance(err, (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused))
+            raise lost from err
         finally:
             try:
                 server.quit()

@@ -23,6 +23,7 @@ from raptor.utility.video_router import router as video_router
 from raptor.ai_integration.content_router import router as content_router
 from raptor.email.router import router as email_router
 from raptor.email.pc_steps import router as pc_steps_router
+from raptor.email.away import router as mail_away_router
 from raptor.telephony.router import router as telephony_router
 from raptor.whatsapp.router import router as whatsapp_router
 from raptor.sms.router import router as sms_router
@@ -145,6 +146,7 @@ app.include_router(vad_router, prefix="/api/raptor/vad", tags=["Raptor - Call VA
 app.include_router(video_router, prefix="/api/raptor/video", tags=["Raptor - Video Compressor"])
 app.include_router(content_router, prefix="/api/raptor/content", tags=["Raptor - AI Content Suite"])
 app.include_router(pc_steps_router, prefix="/api/raptor/email", tags=["Raptor - Email Automation"])
+app.include_router(mail_away_router, prefix="/api/raptor/email", tags=["Raptor - Email Automation"])
 app.include_router(email_router, prefix="/api/raptor/email", tags=["Raptor - Email Automation"])
 app.include_router(telephony_router, prefix="/api/raptor/telephony", tags=["Raptor - Phone provider calls"])
 app.include_router(whatsapp_router, prefix="/api/raptor/whatsapp", tags=["Raptor - WhatsApp Automation"])
