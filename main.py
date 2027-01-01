@@ -22,6 +22,7 @@ from raptor.utility.vad_router import router as vad_router
 from raptor.utility.video_router import router as video_router
 from raptor.ai_integration.content_router import router as content_router
 from raptor.email.router import router as email_router
+from raptor.email.pc_steps import router as pc_steps_router
 from raptor.telephony.router import router as telephony_router
 from raptor.whatsapp.router import router as whatsapp_router
 from raptor.sms.router import router as sms_router
@@ -39,6 +40,7 @@ from raptor.team_router import router as team_router
 from raptor.connections.router import router as connections_router
 from raptor.connections.hooks import router as connection_hooks_router
 from raptor.tick import router as tick_router
+from raptor.push import router as push_router
 
 # Initialize the main API hub
 app = FastAPI(title="Websites Central API")
@@ -142,6 +144,7 @@ app.include_router(threader_router, prefix="/api/raptor/threader", tags=["Raptor
 app.include_router(vad_router, prefix="/api/raptor/vad", tags=["Raptor - Call VAD"])
 app.include_router(video_router, prefix="/api/raptor/video", tags=["Raptor - Video Compressor"])
 app.include_router(content_router, prefix="/api/raptor/content", tags=["Raptor - AI Content Suite"])
+app.include_router(pc_steps_router, prefix="/api/raptor/email", tags=["Raptor - Email Automation"])
 app.include_router(email_router, prefix="/api/raptor/email", tags=["Raptor - Email Automation"])
 app.include_router(telephony_router, prefix="/api/raptor/telephony", tags=["Raptor - Phone provider calls"])
 app.include_router(whatsapp_router, prefix="/api/raptor/whatsapp", tags=["Raptor - WhatsApp Automation"])
@@ -173,6 +176,7 @@ app.include_router(connection_hooks_router, prefix="/api/raptor/hooks", tags=["R
 app.include_router(automations_router, prefix="/api/automations", tags=["Raptor - CRM Automations"])
 # ONE scheduler entry for all of the above and the CRM's WhatsApp / text queues (raptor/tick.py; the repository's raptor-tick workflow calls it).
 app.include_router(tick_router, prefix="/api/raptor", tags=["Raptor - Scheduled run"])
+app.include_router(push_router, prefix="/api/raptor", tags=["Raptor - Phone alerts"])
 # A person's meetings and tasks for Google Calendar / Outlook; the secret is in the address (calendar services send no sign-in).
 app.include_router(calendar_router, prefix="/api/raptor/calendar", tags=["Raptor - CRM Calendar"])
 # The CRM API for other programs, with the keys an owner or admin makes in the CRM.

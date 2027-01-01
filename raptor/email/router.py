@@ -548,6 +548,8 @@ def _send_one_batch(campaign_id: str) -> dict:
         if not within_business_hours(account):
             return {'skipped': 'outside_business_hours'}
         limit = send_limit(account)
+        if limit.get('stopped'):
+            return {'skipped': 'stopped_by_shoonya'}
         if limit.get('blocked') and not limit.get('unknown'):
             return {'skipped': 'mailbox_needs_approval'}
 
@@ -668,6 +670,8 @@ def send_test_email(account_id: str, payload: dict = Body(...), user_id: str = D
     if not subject or not body.strip() or len(body) > 500_000:
         raise HTTPException(status_code=400, detail="Write a subject and an email first.")
     limit = send_limit(account)
+    if limit.get('stopped'):
+        raise HTTPException(status_code=409, detail="Shoonya has stopped your email sending. The reason is at the top of the Email page.")
     if limit.get('blocked'):
         raise HTTPException(status_code=409, detail="This mailbox is waiting for approval, so it cannot send yet.")
     files = payload.get('attachments') or None

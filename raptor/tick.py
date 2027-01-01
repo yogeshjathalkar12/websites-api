@@ -162,9 +162,15 @@ def step_mail_health() -> dict:
     return reputation.check_due()
 
 
+def step_push() -> dict:
+    """Alerts for phones that were not reached at once (raptor/push.py)."""
+    from raptor import push
+    return {'sent': push.run()['sent']}
+
+
 # Order matters a little: what people are waiting on right now first, housekeeping last.
 STEPS = [
-    ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email', step_email), ('email_triggers', step_email_triggers),
+    ('push', step_push), ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email', step_email), ('email_triggers', step_email_triggers),
     ('email_sequences', step_email_sequences), ('email_followups', step_email_followups), ('ab_tests', step_ab_tests), ('whatsapp', step_whatsapp), ('sms', step_sms),
     ('relay_files', step_relay_files), ('mail_health', step_mail_health), ('red_alert', step_red_alert),
 ]

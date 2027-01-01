@@ -66,21 +66,23 @@ def wa_contact(account: dict, person: dict):
     return found, ''
 
 
-def send_whatsapp(sequence: dict, enrollment: dict, step: dict, account: dict, contact: dict) -> str:
-    """Sends the template. The caller has already moved the person on, so a program that dies here skips a message instead of sending it twice."""
+def send_whatsapp(sequence: dict, enrollment: dict, step: dict, account: dict, contact: dict, folder: str = None, tell=None) -> str:
+    """Sends the template. The caller has already moved the person on, so a program that dies here skips a message instead of sending it twice.
+    folder: whose files the step may use (a step that came from somebody's PC). tell(status, text, message_id): who writes the result down instead of note()."""
     from raptor.whatsapp import router as wa, template_media
+    tell = tell or (lambda status, text='', message_id=None: note(enrollment, step, 'whatsapp', status, text, message_id))
     try:
         provider = wa._decrypted_provider(account)
         words = [contact.get('first_name') or 'there'] if step.get('wa_uses_name') else []
         message_id = provider.send_template(contact['phone'], step['wa_template'], step.get('wa_language') or 'en_US', words,
-                                            **wa._template_extra(provider, account, step.get('wa_media')))
+                                            **wa._template_extra(provider, account, step.get('wa_media'), folder=folder))
     except Exception as err:
         again = err.again if isinstance(err, template_media.MediaProblem) else wa._is_temporary(err)
         if again:
             return RETRY
-        note(enrollment, step, 'whatsapp', 'failed', wa._meta_error_text(err))
+        tell('failed', wa._meta_error_text(err))
         return FAILED
-    note(enrollment, step, 'whatsapp', 'sent', step['wa_template'], message_id)
+    tell('sent', step['wa_template'], message_id)
     try:
         conversation = wa._touch_conversation(account['id'], contact['phone'], 'outbound', f"[Sequence: {sequence['name']}]", contact.get('crm_contact_id'))
         supabase.table('whatsapp_events').insert({'account_id': account['id'], 'contact_phone': contact['phone'], 'direction': 'outbound', 'event_type': 'sent',

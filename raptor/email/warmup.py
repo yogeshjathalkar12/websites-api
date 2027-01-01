@@ -18,7 +18,7 @@ WARMUP_DAILY_STEP = 5
 
 def todays_allowed_volume(account: dict) -> int:
     """How many emails this account may have sent by the end of today: its warm-up ramp, narrowed by the rule on
-    several mailboxes (0 for an extra mailbox without approval; with an approval, one daily number for all of them).
+    several mailboxes (0 while Shoonya has stopped the company's email, db 2027-01-06_b; 0 for an extra mailbox without approval; with an approval, one daily number for all of them).
     Every sending path compares sent_today_count() with this, so the rule holds for all of them."""
     limit = send_limit(account)
     if limit.get('blocked'):
