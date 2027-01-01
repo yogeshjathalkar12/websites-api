@@ -175,10 +175,11 @@ def test_a_sequence_step_sends_its_file(env, monkeypatch):
     seq = {'id': 's1', 'name': 'n', 'status': 'active', 'whatsapp_accounts': env.account}
     monkeypatch.setattr(type(env.table('x')), 'lte', lambda self, *a: self, raising=False)
     monkeypatch.setattr(type(env.table('x')), 'in_', lambda self, col, vals: (self.filters.append(lambda r: r.get(col) in vals), self)[1], raising=False)
+    monkeypatch.setattr(type(env.table('x')), 'gte', lambda self, *a: self, raising=False)
     env.tables['whatsapp_sequence_steps'] = [{'sequence_id': 's1', 'template_name': 't', 'delay_hours': 0, 'step_order': 0, 'header_media': media}]
 
     def run():
-        env.tables['whatsapp_sequence_enrollments'] = [{'id': 'e1', 'status': 'active', 'current_step': 0, 'next_send_at': '2026-12-01', 'whatsapp_sequences': seq,
+        env.tables['whatsapp_sequence_enrollments'] = [{'id': 'e1', 'status': 'active', 'current_step': 0, 'next_send_at': '2026-12-01', 'created_at': '2026-11-30', 'whatsapp_sequences': seq,
                                                         'whatsapp_contacts': {'phone': '919876543210'}}]
         return wa._advance_due_enrollments(NOW), env.tables['whatsapp_sequence_enrollments'][0]
     env.storage.fail = OSError('network')

@@ -43,6 +43,7 @@ import hmac
 import os
 import re
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Body, Request, Header
@@ -63,6 +64,7 @@ from . import analytics
 from . import reputation
 from . import company_mail
 from . import contact_rules
+from . import best_time
 from . import sending
 from .spintax import render_email
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours, send_limit
@@ -468,7 +470,7 @@ def _next_recipients(campaign: dict, account: dict, take: int):
     def pending():
         return supabase.table('email_campaign_recipients').select('*, email_contacts(*)').eq('campaign_id', campaign['id']).eq('status', 'pending')
 
-    if not contact_rules.installed(account):
+    if not contact_rules.installed(account):       # (a best time needs the same column: see _put_off_to_best_time)
         return pending().limit(take).execute().data or [], 0
     days = contact_rules.days_for(account, campaign)
     ready, put_aside, seen = [], 0, set()
@@ -482,19 +484,41 @@ def _next_recipients(campaign: dict, account: dict, take: int):
             break
         seen.update(r['id'] for r in rows)
         wait = contact_rules.waiting(account, f"campaign:{campaign['id']}", days, [r['email_contacts']['email'] for r in rows], now)
-        by_time = {}
+        by_time, free = {}, []
         for r in rows:
             until = wait.get(str(r['email_contacts']['email']).strip().lower())
             if until is None:
-                ready.append(r)
+                free.append(r)
             else:
                 by_time.setdefault(contact_rules.look_again_at(until, now), []).append(r['id'])
+        go = _put_off_to_best_time(campaign, account, free, now)
+        ready.extend(go)
+        put_aside += len(free) - len(go)
         for again, ids in by_time.items():
             supabase.table('email_campaign_recipients').update({'wait_until': again}).in_('id', ids).execute()
             put_aside += len(ids)
         if len(ready) >= take:
             break
     return ready[:take], put_aside
+
+
+def _put_off_to_best_time(campaign: dict, account: dict, rows: list, now: datetime) -> list:
+    """The ones to send to now. With "best time" chosen, each of the others waits once for the hour they usually read (best_time.py)."""
+    if not campaign.get('best_time'):
+        return rows
+    asked = [r for r in rows if r.get('best_at') is None]
+    times = best_time.times_for(account, [r['email_contacts']['email'] for r in asked], now) if asked else {}
+    go, later = [r for r in rows if r.get('best_at') is not None], {}
+    for r in asked:
+        at = times.get(str(r['email_contacts']['email']).strip().lower())
+        if at is None or at <= now:
+            go.append(r)
+        else:
+            later.setdefault(at.isoformat(), []).append(r['id'])
+    for at, ids in later.items():
+        for i in range(0, len(ids), 100):
+            supabase.table('email_campaign_recipients').update({'wait_until': at, 'best_at': at}).in_('id', ids[i:i + 100]).execute()
+    return go
 
 
 def _send_one_batch(campaign_id: str) -> dict:
@@ -552,7 +576,7 @@ def _send_one_batch(campaign_id: str) -> dict:
                 waiting = supabase.table('email_campaign_recipients').select('id', count='exact').eq('campaign_id', campaign_id).eq('status', 'pending').limit(1).execute()
                 if waiting.data:         # not finished: the scheduled run goes on with it until everybody's days are over
                     supabase.table('email_campaigns').update({'status': 'sending'}).eq('id', campaign_id).execute()
-                    return {'skipped': 'everyone_waiting', 'waiting': waiting.count or len(waiting.data)}
+                    return {'skipped': 'everyone_waiting', 'waiting': waiting.count or len(waiting.data), **({'best_time': True} if campaign.get('best_time') else {})}
             if not supabase.table('email_campaign_recipients').select('id').eq('campaign_id', campaign_id).limit(1).execute().data:
                 return {'skipped': 'no_recipients', 'detail': NO_RECIPIENTS}
             supabase.table('email_campaigns').update({'status': 'done'}).eq('id', campaign_id).execute()
@@ -620,6 +644,53 @@ def _send_one_batch(campaign_id: str) -> dict:
         return result
     finally:
         _release_lock(campaign_id)
+
+
+TESTS_PER_HOUR = 20
+_tests: dict = {}            # account id -> when its last tests went
+
+
+@router.post("/accounts/{account_id}/test-email", dependencies=[Depends(pro_required)])
+def send_test_email(account_id: str, payload: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """"Send me a test": the email as somebody would get it, to the signed-in person's OWN address and nobody else's. Body: {subject, body_html, attachments?}.
+    It carries no tracking, counts as nobody's campaign email and ignores the sending hours."""
+    account = supabase.table('email_accounts').select('*').eq('id', account_id).limit(1).execute().data
+    if not account:
+        raise HTTPException(status_code=404, detail="Sending account not found.")
+    account = account[0]
+    if account['owner_id'] != user_id:
+        raise HTTPException(status_code=403, detail="You don't own this sending account.")
+    found = supabase.auth.admin.get_user_by_id(user_id)
+    to = str(getattr(getattr(found, 'user', None), 'email', '') or '').strip()
+    if not _EMAIL_SHAPE.match(to):
+        raise HTTPException(status_code=400, detail="Your sign-in has no email address to send a test to.")
+    subject, body = str(payload.get('subject') or '').strip()[:500], str(payload.get('body_html') or '')
+    if not subject or not body.strip() or len(body) > 500_000:
+        raise HTTPException(status_code=400, detail="Write a subject and an email first.")
+    limit = send_limit(account)
+    if limit.get('blocked'):
+        raise HTTPException(status_code=409, detail="This mailbox is waiting for approval, so it cannot send yet.")
+    files = payload.get('attachments') or None
+    problem = providers.files_hold_reason(account, files)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    now = time.time()
+    recent = [t for t in _tests.get(account_id, []) if now - t < 3600]
+    if len(recent) >= TESTS_PER_HOUR:
+        raise HTTPException(status_code=429, detail=f"That is {TESTS_PER_HOUR} tests in one hour. Try again a little later.")
+    _tests[account_id] = recent + [now]
+
+    me = {'email': to, 'first_name': 'Priya', 'last_name': '', 'company': 'Example Company'}
+    link = os.environ['APP_BASE_URL'].rstrip('/') + '/'               # not a real unsubscribe link: a test must never unsubscribe the sender
+    try:
+        sending.get_ready_provider(account).send(account['from_email'], account['from_name'], to, '[Test] ' + render_email(subject, me, link),
+                                                 render_email(body, me, link), **({'attachments': files} if files else {}))
+    except providers.ProviderRateLimited:
+        raise HTTPException(status_code=503, detail="The mail service is at its limit right now. Try again in a few minutes.")
+    except Exception as err:
+        print(f"Test email failed for account {account_id}: {type(err).__name__}")
+        raise HTTPException(status_code=502, detail=f"The test could not be sent: {str(err)[:200]}")
+    return {'sent_to': to, 'through_pc': account.get('provider') == 'desktop'}
 
 
 @router.post("/accounts/{account_id}/contacts", dependencies=[Depends(pro_required)])

@@ -148,7 +148,7 @@ def test_a_failing_step_waits_and_does_not_stop_the_others(monkeypatch):
     seq = {'id': 's1', 'name': 'n', 'status': 'active', 'whatsapp_accounts': ACCOUNT}
 
     def enrolment(n, phone):
-        return {'id': f'e{n}', 'status': 'active', 'current_step': 0, 'next_send_at': '2026-12-01', 'whatsapp_sequences': seq, 'whatsapp_contacts': {'phone': phone}}
+        return {'id': f'e{n}', 'status': 'active', 'current_step': 0, 'next_send_at': '2026-12-01', 'created_at': '2026-11-30', 'whatsapp_sequences': seq, 'whatsapp_contacts': {'phone': phone}}
 
     db = wa_db(monkeypatch, whatsapp_sequence_enrollments=[enrolment(1, 'bad'), enrolment(2, '911111111111')],
                whatsapp_sequence_steps=[{'sequence_id': 's1', 'template_name': 't', 'delay_hours': 0}])
@@ -167,6 +167,21 @@ def test_a_failing_step_waits_and_does_not_stop_the_others(monkeypatch):
     first, second = db.data['whatsapp_sequence_enrollments']
     assert first['current_step'] == 0 and first['next_send_at'] > now.isoformat()
     assert second['status'] == 'completed'
+
+
+def test_whatsapp_stops_for_somebody_who_answered_since_it_began(monkeypatch):
+    now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+    seq = {'id': 's1', 'name': 'n', 'status': 'active', 'whatsapp_accounts': ACCOUNT}
+    row = lambda n, phone: {'id': n, 'status': 'active', 'current_step': 0, 'next_send_at': '2026-12-01', 'created_at': '2026-11-30', 'whatsapp_sequences': seq, 'whatsapp_contacts': {'phone': phone}}
+    event = lambda phone, at: {'id': phone, 'account_id': ACCOUNT['id'], 'direction': 'inbound', 'contact_phone': phone, 'created_at': at}
+    db = wa_db(monkeypatch, whatsapp_sequence_enrollments=[row('a', '911111111111'), row('b', '922222222222')],
+               whatsapp_events=[event('911111111111', '2026-12-02'), event('922222222222', '2026-10-01')], whatsapp_sequence_steps=[{'sequence_id': 's1', 'template_name': 't', 'delay_hours': 0}])
+    monkeypatch.setattr(wa, '_decrypted_provider', lambda a: type('P', (), {'send_template': lambda *a: 'm'})())
+    monkeypatch.setattr(wa, 'todays_allowed_volume', lambda a: 100)
+    monkeypatch.setattr(wa, '_touch_conversation', lambda *a, **k: 'conv')
+    out = wa._advance_due_enrollments(now)
+    assert (out['answered'], out['sent']) == (1, 1)
+    assert [e['status'] for e in db.data['whatsapp_sequence_enrollments']] == ['stopped', 'completed']
 
 
 class Req:

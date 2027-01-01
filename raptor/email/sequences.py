@@ -18,8 +18,10 @@ trigger -> sequence wiring yet; that's the natural next connection point
 (a trigger's "action" becoming "enroll in sequence" instead of "send
 this one email") once this stands on its own.
 
-process_due_sequence_steps() is the cron-driven half, same rhythm as
-/tick, /trigger-tick, /followup-tick.
+process_due_sequence_steps() is the cron-driven half: a step of the one scheduled run (raptor/tick.py).
+
+A step can also be a WhatsApp message or a call, and a sequence stops for
+somebody who answers: see mixed.py.
 
 BRANCHING: a step can optionally route to a DIFFERENT next step
 depending on whether it was opened/clicked, instead of always advancing
@@ -58,6 +60,8 @@ from . import tracking
 from . import company_mail
 from . import contact_rules
 from . import providers
+from . import best_time
+from . import mixed
 from .spintax import render_email
 from .sending import unsubscribe_url, get_ready_provider
 from .warmup import todays_allowed_volume, sent_today_count, within_business_hours
@@ -79,16 +83,8 @@ def enroll_contacts(sequence_id: str, contact_ids: list) -> dict:
     if not contact_ids:
         return {'enrolled': 0, 'skipped': 0}
 
-    existing_active = {
-        row['contact_id'] for row in
-        supabase.table('email_sequence_enrollments')
-        .select('contact_id')
-        .eq('sequence_id', sequence_id)
-        .eq('status', 'active')
-        .in_('contact_id', contact_ids)
-        .execute()
-        .data
-    }
+    existing_active = {row['contact_id'] for row in all_rows(
+        lambda: supabase.table('email_sequence_enrollments').select('id, contact_id').eq('sequence_id', sequence_id).eq('status', 'active'))}
     to_enroll = [cid for cid in contact_ids if cid not in existing_active]
     if not to_enroll:
         return {'enrolled': 0, 'skipped': len(contact_ids)}
@@ -99,7 +95,8 @@ def enroll_contacts(sequence_id: str, contact_ids: list) -> dict:
         {'sequence_id': sequence_id, 'contact_id': cid, 'current_step': 0, 'next_send_at': next_send_at, 'status': 'active'}
         for cid in to_enroll
     ]
-    supabase.table('email_sequence_enrollments').insert(rows).execute()
+    for i in range(0, len(rows), 500):
+        supabase.table('email_sequence_enrollments').insert(rows[i:i + 500]).execute()
     return {'enrolled': len(to_enroll), 'skipped': len(contact_ids) - len(to_enroll)}
 
 
@@ -194,12 +191,12 @@ def _advance_enrollment(enrollment: dict, steps: list) -> None:
     next_index = enrollment['current_step'] + 1
     if next_index >= len(steps):
         supabase.table('email_sequence_enrollments').update(
-            {'current_step': next_index, 'status': 'completed'}
+            {'current_step': next_index, 'status': 'completed', 'awaiting_branch_evaluation': False}
         ).eq('id', enrollment['id']).execute()
     else:
         next_send_at = (datetime.now(timezone.utc) + timedelta(hours=steps[next_index]['delay_hours'])).isoformat()
         supabase.table('email_sequence_enrollments').update(
-            {'current_step': next_index, 'next_send_at': next_send_at}
+            {'current_step': next_index, 'next_send_at': next_send_at, 'awaiting_branch_evaluation': False}      # left on, the next email was skipped
         ).eq('id', enrollment['id']).execute()
 
 
@@ -212,6 +209,81 @@ def _hold_enrollment(enrollment: dict) -> None:
 def _wait_enrollment(enrollment: dict, until: datetime) -> None:
     """Another flow emailed this person too recently (contact_rules.py): the same step is tried again later, nothing is skipped."""
     supabase.table('email_sequence_enrollments').update({'next_send_at': contact_rules.look_again_at(until)}).eq('id', enrollment['id']).execute()
+
+
+def _change(enrollment: dict, **values) -> None:
+    supabase.table('email_sequence_enrollments').update(values).eq('id', enrollment['id']).execute()
+
+
+def _take(enrollment: dict, minutes: int = 30) -> bool:
+    """Takes this person's turn. Two runs at the same time: only one gets it, so nobody gets the same email twice."""
+    now = datetime.now(timezone.utc)
+    return bool(supabase.table('email_sequence_enrollments').update({'next_send_at': (now + timedelta(minutes=minutes)).isoformat()})
+                .eq('id', enrollment['id']).eq('status', 'active').eq('current_step', enrollment['current_step'])
+                .lte('next_send_at', now.strftime('%Y-%m-%dT%H:%M:%S.%fZ')).execute().data)
+
+
+MAX_FAILURES = 3
+
+
+def _after_failure(enrollment: dict, step: dict, new_columns: bool) -> bool:
+    """Tries again later; after three failures of the same email this person's sequence stops instead of trying for ever."""
+    failed = supabase.table('email_sequence_sends').select('id').eq('enrollment_id', enrollment['id']).eq('step_id', step['id']).eq('status', 'failed').limit(MAX_FAILURES).execute().data or []
+    if len(failed) >= MAX_FAILURES:
+        _change(enrollment, status='stopped', **({'stop_reason': 'This email could not be sent three times'} if new_columns else {}))
+        return True
+    _change(enrollment, next_send_at=mixed.later(6))
+    return False
+
+
+def _other_step(sequence: dict, enrollment: dict, step: dict, steps: list, person: dict, results: dict) -> bool:
+    """A WhatsApp message or a call. -> False when it is not their turn yet (nothing changed)."""
+    email, position = enrollment['email_contacts']['email'], enrollment['current_step']
+
+    def count(name):
+        results[name] = results.get(name, 0) + 1
+
+    if step['channel'] == 'call':
+        if enrollment.get('wait_task_id'):
+            until = contact_rules._when(enrollment.get('wait_until'))
+            if person.get('call_done') or not until or until <= datetime.now(timezone.utc):
+                _change(enrollment, wait_task_id=None, wait_until=None)
+                _advance_enrollment(enrollment, steps)
+            else:
+                _change(enrollment, next_send_at=mixed.later(1))
+            return True
+        if not _take(enrollment):
+            return True
+        task = mixed.make_call_task(sequence, enrollment, step, person, email)
+        if not task:
+            mixed.note(enrollment, step, 'call', 'skipped', 'The call task could not be made')
+            count('step_skipped')
+            _advance_enrollment(enrollment, steps)
+            return True
+        count('call_tasks')
+        if enrollment['current_step'] + 1 >= len(steps):           # nothing after the call: nothing to wait for
+            _advance_enrollment(enrollment, steps)
+        else:
+            _change(enrollment, next_send_at=mixed.later(1))
+        return True
+
+    account = mixed.wa_account(step)
+    contact, why = mixed.wa_contact(account, person) if account else (None, 'The WhatsApp number of this step is no longer connected')
+    if not contact:
+        mixed.note(enrollment, step, 'whatsapp', 'skipped', why)
+        count('step_skipped')
+        _advance_enrollment(enrollment, steps)
+        return True
+    if not mixed.wa_can_send_now(account, datetime.now(timezone.utc)):
+        return False
+    if not _take(enrollment):
+        return True
+    _advance_enrollment(enrollment, steps)                         # moved on before sending: see mixed.send_whatsapp
+    outcome = mixed.send_whatsapp(sequence, enrollment, step, account, contact)
+    if outcome == mixed.RETRY:
+        _change(enrollment, current_step=position, status='active', next_send_at=mixed.later(mixed.RETRY_HOURS))
+    count({mixed.DONE: 'whatsapp_sent', mixed.RETRY: 'whatsapp_later'}.get(outcome, 'failed'))
+    return True
 
 
 def process_due_sequence_steps(limit: int = 100) -> dict:
@@ -266,6 +338,7 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
             .eq('sequence_id', seq['id'])
             .eq('status', 'active')
             .lte('next_send_at', now_iso)
+            .order('next_send_at')
             .limit(limit)
             .execute()
             .data
@@ -275,6 +348,12 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
 
         suppressed_emails = {row['email'] for row in all_rows(lambda: supabase.table('email_suppressions').select('email').eq('account_id', account['id']))}
 
+        new_columns = mixed.installed(seq)
+        crm = mixed.people([e['id'] for e in due]) if new_columns else {}
+        if crm is None:                   # no answer about who replied: this sequence waits for the next run
+            results['failed'] += 1
+            continue
+        reading_times = None
         waiting = None                    # asked once per sequence, and only when somebody is really about to be emailed
         for enrollment in due:
             if processed >= limit:
@@ -294,6 +373,13 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                 processed += 1
                 continue
 
+            person = crm.get(enrollment['id']) or {}
+            if new_columns and seq['stop_on_reply'] and person.get('answered'):
+                _change(enrollment, status='stopped', stop_reason='Answered on WhatsApp' if person['answered'] == 'whatsapp' else 'Answered by email')
+                results['stopped_answered'] = results.get('stopped_answered', 0) + 1
+                processed += 1
+                continue
+
             if enrollment.get('awaiting_branch_evaluation'):
                 _evaluate_branch(enrollment, steps, branches_by_step)
                 results['branch_evaluated'] += 1
@@ -309,6 +395,11 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
 
             step = steps[step_index]
 
+            if step.get('channel', 'email') != 'email':
+                if _other_step(seq, enrollment, step, steps, person, results):
+                    processed += 1
+                continue
+
             if not step.get('is_transactional') and '{{unsubscribe_url}}' not in step['body_html']:
                 # Don't let one bad step stall the entire sequence for
                 # every enrollee behind it — skip and advance, but log
@@ -323,6 +414,15 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                 continue
 
             if not step.get('is_transactional'):
+                if seq.get('best_time') and enrollment.get('best_step') != step_index:
+                    if reading_times is None:
+                        reading_times = best_time.times_for(account, [e['email_contacts']['email'] for e in due])
+                    best = reading_times.get(contact['email'].strip().lower())
+                    _change(enrollment, best_step=step_index, **({'next_send_at': best.isoformat()} if best else {}))      # looked up once per email
+                    if best and best > datetime.now(timezone.utc):
+                        results['best_time'] = results.get('best_time', 0) + 1
+                        processed += 1
+                        continue
                 # Left unrecorded on purpose — no advance means a later
                 # tick retries this same step once capacity/hours allow.
                 if not within_business_hours(account):
@@ -347,6 +447,8 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                 processed += 1
                 continue
 
+            if not _take(enrollment):
+                continue
             unsub_link = unsubscribe_url(account['id'], contact['email'])
             subject = render_email(step['subject'], contact, unsub_link)
             body = render_email(step['body_html'], contact, unsub_link)
@@ -382,15 +484,16 @@ def process_due_sequence_steps(limit: int = 100) -> dict:
                 _hold_enrollment(enrollment)
                 results['held_attachments'] = results.get('held_attachments', 0) + 1
                 print(f"A sequence step is waiting for its files: {err}")
+            except providers.ProviderRateLimited as err:
+                _hold_enrollment(enrollment)                     # nothing is wrong with this person
+                print(f"A sequence email waits, the provider is at its limit: {err}")
             except Exception as err:
                 supabase.table('email_sequence_sends').insert({
                     'id': send_id, 'enrollment_id': enrollment['id'], 'step_id': step['id'],
                     'account_id': account['id'], 'contact_email': contact['email'],
                     'status': 'failed',
                 }).execute()
-                # Enrollment stays at the same step on purpose — a
-                # provider error should retry the send, not silently
-                # skip a message that never went out.
+                _after_failure(enrollment, step, new_columns)     # the same step again later, never a message skipped silently
                 results['failed'] += 1
                 print(f"Sequence step send failed for {contact['email']}: {err}")
 

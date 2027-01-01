@@ -1,8 +1,10 @@
 """raptor/tick.py - ONE scheduled call that keeps everything moving while nobody has Raptor open.
 
 Until now these only ran when someone's browser or desktop asked: the WhatsApp and text messages the CRM queued (the web app called /crm/dispatch
-whenever a tab was open) and the campaigns, WhatsApp and text sequences (each had its own /tick that nothing called). This module runs them from one
-endpoint, so ONE scheduler entry (the website repository's `raptor-tick` workflow) is enough.
+whenever a tab was open) and the campaigns, WhatsApp and text sequences (each had its own /tick that nothing called), and since 2027-01-05 the email sequences, triggers, follow-ups and A/B
+winners. This module runs them from one
+endpoint, so ONE scheduler entry is enough: the database's own clock (db/migrations/2027-01-05_c_scheduled_run.sql, every ten minutes) and, as a spare,
+the website repository's `raptor-tick` workflow, which GitHub starts only every few hours. Two runs never overlap.
 
 NOT in here on purpose: the CRM automations (`crm-automations.yml`, hourly) and the connections' refresh (`connections-refresh.yml`) already have a scheduler
 of their own, and running them from here as well would run them twice.
@@ -16,16 +18,19 @@ an address, a message or an error text.
 import hmac
 import logging
 import os
+import threading
 import time
 
 from fastapi import APIRouter, Header, HTTPException
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+_running = threading.Lock()
 
 BUDGET_SECONDS = 80            # Render closes a request after about 100 seconds
 OWNERS_PER_STEP = 25           # organizations served per step per call (the queues are served a batch at a time, oldest first)
 RELAY_FILE_DAYS = 7
+EMAILS_PER_STEP = 15           # emails one step may send in one call: sending takes a second or two each, and the next call goes on
 
 
 def _check_secret(secret):
@@ -103,6 +108,44 @@ def step_email() -> dict:
     return email.tick()
 
 
+def _sequences_ready() -> bool:
+    """The email sequences, triggers and follow-ups run from here only once 2027-01-05_a_mixed_sequences.sql is in: that file first pauses the ones that had
+    been stuck for days, so that nobody is emailed out of the blue."""
+    try:
+        _db().table('email_sequences').select('stop_on_reply').limit(1).execute()
+        return True
+    except Exception as err:
+        if '42703' in str(err) or 'stop_on_reply' in str(err):
+            return False
+        raise
+
+
+def step_email_triggers() -> dict:
+    from raptor.email import triggers
+    return triggers.process_due_trigger_events(limit=EMAILS_PER_STEP) if _sequences_ready() else {}
+
+
+def step_email_sequences() -> dict:
+    from raptor.email import sequences
+    return sequences.process_due_sequence_steps(limit=EMAILS_PER_STEP) if _sequences_ready() else {}
+
+
+def step_email_followups() -> dict:
+    from raptor.email import branching
+    return branching.process_due_followups(limit=EMAILS_PER_STEP) if _sequences_ready() else {}
+
+
+def step_ab_tests() -> dict:
+    from raptor.email import ab_testing
+    return ab_testing.check_and_finalize_due_tests() if _sequences_ready() else {}
+
+
+def step_red_alert() -> dict:
+    """A notice for Shoonya when a company's mailbox or domain gets into trouble."""
+    from raptor.email import health_alert
+    return health_alert.check_due()
+
+
 def step_relay_files() -> dict:
     """Deletes files that went with web-written email and were never collected (db/migrations/2026-12-07_b_relay_attachments.sql)."""
     db = _db()
@@ -121,8 +164,9 @@ def step_mail_health() -> dict:
 
 # Order matters a little: what people are waiting on right now first, housekeeping last.
 STEPS = [
-    ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email', step_email), ('whatsapp', step_whatsapp), ('sms', step_sms),
-    ('relay_files', step_relay_files), ('mail_health', step_mail_health),
+    ('whatsapp_crm', step_whatsapp_crm), ('sms_crm', step_sms_crm), ('email', step_email), ('email_triggers', step_email_triggers),
+    ('email_sequences', step_email_sequences), ('email_followups', step_email_followups), ('ab_tests', step_ab_tests), ('whatsapp', step_whatsapp), ('sms', step_sms),
+    ('relay_files', step_relay_files), ('mail_health', step_mail_health), ('red_alert', step_red_alert),
 ]
 
 
@@ -145,4 +189,9 @@ def run_all(steps=None, budget: float = BUDGET_SECONDS, clock=time.monotonic) ->
 @router.post("/tick")
 def tick(x_automation_secret: str = Header(None)):
     _check_secret(x_automation_secret)
-    return run_all()
+    if not _running.acquire(blocking=False):           # the other clock was first
+        return {'another_run': {'deferred': True}}
+    try:
+        return run_all()
+    finally:
+        _running.release()

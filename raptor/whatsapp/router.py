@@ -663,7 +663,7 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
         .execute()
         .data
     ) or []
-    processed, sent, failed, suppressed_count = 0, 0, 0, 0
+    processed, sent, failed, suppressed_count, answered = 0, 0, 0, 0, 0
     sent_now: dict = {}
 
     def change(enrollment_id, values):
@@ -688,6 +688,12 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
         if supabase.table('whatsapp_suppressions').select('id').eq('account_id', account['id']).in_('phone', forms).limit(1).execute().data:
             change(enrollment['id'], {'status': 'stopped'})
             suppressed_count += 1
+            continue
+
+        # Somebody who answered is talking to a person now: the next ready-made message would only be rude.
+        if supabase.table('whatsapp_events').select('id').eq('account_id', account['id']).eq('direction', 'inbound').in_('contact_phone', forms).gte('created_at', enrollment['created_at']).limit(1).execute().data:
+            change(enrollment['id'], {'status': 'stopped'})
+            answered += 1
             continue
 
         steps = supabase.table('whatsapp_sequence_steps').select('*').eq('sequence_id', sequence['id']).order('step_order').execute().data
@@ -733,7 +739,7 @@ def _advance_due_enrollments(now: datetime = None) -> dict:
         except Exception as err:
             print(f"Sequence message was sent but logging it failed for {contact['phone']}: {err}")
 
-    return {'processed': processed, 'sent': sent, 'failed': failed, 'suppressed': suppressed_count}
+    return {'processed': processed, 'sent': sent, 'failed': failed, 'suppressed': suppressed_count, 'answered': answered}
 
 
 # ---------------------------------------------------------------------------
