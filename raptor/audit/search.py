@@ -46,14 +46,14 @@ def _take_quota() -> bool:
         return True
 
 
-def _serp(params: dict) -> dict:
+def _serp(params: dict, steady: bool = False) -> dict:
     """One search. Raises SearchUnavailable with a plain-words reason."""
     if not services.configured():
         raise SearchUnavailable("Google search is not set up yet: its search key (SERPAPI_KEY) is missing, so rankings, ratings, news and the market view cannot be read.")
     if not _take_quota():
         raise SearchUnavailable("Today's audit search allowance has been used up. It resets tomorrow.")
     try:
-        data = services.search(params)
+        data = services.search(params, steady=steady)
     except services.SerpError as e:
         raise SearchUnavailable(str(e))
     if data.get("error") and "hasn't returned any results" not in data["error"].lower() and "no results" not in data["error"].lower():
@@ -159,7 +159,7 @@ def _news(company: str, serp):
 def run(inputs: dict, serp=None):
     """-> (checks, rankings). `serp` lets tests stand in for the search service. rankings = one row per search, kept for the report's evidence table
     and the competitor comparison."""
-    serp = serp or _serp
+    ranks, serp = serp or (lambda p: _serp(p, steady=True)), serp or _serp         # a position needs the service whose order can be relied on
     site, company, city = inputs["site"], inputs["company"], inputs.get("city")
     reg = site["registrable"]
     when = datetime.now(timezone.utc).strftime("%d %b %Y")
@@ -175,7 +175,7 @@ def run(inputs: dict, serp=None):
         if city:
             params["location"] = city
         try:
-            data = serp(params)
+            data = ranks(params)
         except SearchUnavailable as e:
             reason = str(e)
             break

@@ -7,7 +7,7 @@ from raptor import serp
 
 class R:
     def __init__(self, body=None, code=200):
-        self.body, self.status_code = body, code
+        self.body, self.status_code, self.headers = body, code, {}
 
     def json(self):
         if self.body is None:
@@ -35,6 +35,7 @@ class Web:
     def post(self, url, json=None, headers=None, timeout=None):
         assert url == serp.BRIGHT_URL and headers == {"Authorization": "Bearer bk"} and json["zone"] == "z" and json["format"] == "raw"
         self.asked.append(json["url"])
+        self.sent = json
         r = self.bright(json["url"]) if callable(self.bright) else self.bright
         if isinstance(r, Exception):
             raise r
@@ -53,6 +54,7 @@ def web(monkeypatch):
     for n in ("SERPAPI_KEY", "SERPAPI_KEYS", "BRIGHTDATA_API_KEY", "BRIGHTDATA_ZONE"):
         monkeypatch.delenv(n, raising=False)
     serp._rest.clear()
+    monkeypatch.setattr(serp.time, "sleep", lambda s: w.asked.append("waited"))
     serp._credits.update(left=None, at=0.0, since=0)
     return w
 
@@ -108,12 +110,12 @@ def test_bright_data_comes_first_and_its_answer_looks_like_serpapis(bright, monk
         second = "start=10" in url
         return R({"general": {}, "organic": [{"link": "https://%s.com/" % n, "title": n, "description": "about " + n, "global_rank": 9} for n in (("c", "a") if second else ("a", "b"))],
                   "top_ads": [] if second else [{"title": "Ad", "link": "https://ad.com/x", "display_link": "ad.com", "description": "buy"}],
-                  "snack_pack": [{"name": "Clinic", "link": "https://clinic.in", "rating": "4.7", "reviews_cnt": "1,230", "phone": "020 1"}, {"name": "Paid", "sponsored": True}]})
+                  "snack_pack": [{"name": "Clinic", "link": "https://clinic.in", "rating": "4.7", "reviews_cnt": "1,231", "phone": "020 1"}, {"name": "Paid", "sponsored": True}]})
     bright.bright = page
     out = serp.search({"engine": "google", "q": "spa & yoga", "location": "Pune, Maharashtra, India", "gl": "in", "num": 20})
     assert [(r["position"], r["link"], r["snippet"]) for r in out["organic_results"]] == [(1, "https://a.com/", "about a"), (2, "https://b.com/", "about b"), (3, "https://c.com/", "about c")]
     assert out["ads"] == [{"position": 1, "title": "Ad", "link": "https://ad.com/x", "displayed_link": "ad.com", "description": "buy"}]
-    assert out["local_results"]["places"] == [{"position": 1, "title": "Clinic", "website": "https://clinic.in", "phone": "020 1", "rating": 4.7, "reviews": 1230}]
+    assert out["local_results"]["places"] == [{"position": 1, "title": "Clinic", "website": "https://clinic.in", "phone": "020 1", "rating": 4.7, "reviews": 1231}]
     assert bright.asked[0] == "credits" and "a" not in bright.asked and len(bright.asked) == 3
     assert "q=spa+%26+yoga" in bright.asked[1] and "uule=Pune%2CMaharashtra%2CIndia" in bright.asked[1] and "gl=in" in bright.asked[1]
     from raptor.audit import search as audit                             # the audit reads it as it reads SerpAPI's
@@ -167,3 +169,67 @@ def test_keys_are_never_logged(bright, monkeypatch, caplog):
     bright.bright, bright.serp["serp-secret-1"] = requests.ConnectionError("url with serp-secret-1"), OUT
     serp.search(Q)
     assert "secret" not in caplog.text
+
+
+# ---- what the first real searches (2027-01-02) showed ----
+
+def test_a_position_is_never_read_from_bright_data(bright, monkeypatch):
+    from raptor.audit import search as audit
+    with pytest.raises(serp.SerpError):
+        serp.search(Q, steady=True)
+    monkeypatch.setenv("SERPAPI_KEY", "a")
+    bright.bright = R({"organic": [{"name": "Acme", "title": "Acme", "link": "https://acme.com"}]})
+    audit.run({"site": {"registrable": "acme.com"}, "company": "Acme", "city": "Pune, India", "keywords": ["robots"]})
+    assert bright.asked.count("a") == 2 and all("/maps/" in u or "tbm=nws" in u for u in bright.asked if u.startswith("http"))
+
+
+def test_googles_hidden_links_give_the_website_and_never_google(bright):
+    hidden = "https://www.google.com/goto?url=CAES"
+    bright.bright = R({"organic": [{"title": "A", "link": hidden + "1", "display_link": "https://www.justdial.com \u203a ... \u203a Gifts"}, {"title": "B", "link": "/goto?url=2", "display_link": "keralaayurveda.com"},
+                                   {"title": "C", "link": hidden + "3", "display_link": "1.2L+ followers"}, {"title": "D", "link": hidden + "4"}, {"title": "E", "link": "https://real.in/page"}],
+                       "snack_pack": [{"name": "P", "site": hidden, "rating": 4.8, "reviews_cnt": 14000}]})
+    out = serp.search(Q)
+    assert [r["link"] for r in out["organic_results"]] == ["https://www.justdial.com/", "https://keralaayurveda.com/", "https://real.in/page"]
+    assert out["local_results"]["places"] == [{"position": 1, "title": "P", "rating": 4.8}]                # no Google link as a website, no rounded review count
+
+
+def test_profile_searches_ask_for_the_full_addresses(bright):
+    bright.bright = R({"organic": []})
+    serp.search({"q": "site:linkedin.com/in HR Pune"})
+    assert bright.sent["headers"] == {"x-unblock-resolve-links": "all"}
+    serp.search({"q": "hr companies Pune", "location": "Pune, India"})
+    assert "headers" not in bright.sent and "gl=in" in bright.asked[-1]
+
+
+def test_a_refusal_for_now_is_asked_once_more_only_when_nobody_else_can_answer(bright, monkeypatch):
+    answers = [R(None), R({"organic": [{"title": "T", "link": "https://t.in"}]})]
+    bright.bright = lambda url: answers.pop(0)
+    assert serp.search(Q)["organic_results"][0]["title"] == "T" and "waited" in bright.asked
+    monkeypatch.setenv("SERPAPI_KEY", "a")
+    bright.asked.clear()
+    bright.bright = R(None)
+    assert serp.search(Q)["organic_results"][0]["title"] == "a" and "waited" not in bright.asked
+
+
+def test_one_matching_place_is_found_through_the_list_of_local_businesses(bright):
+    bright.bright = lambda url: R({"general": {}}) if "/maps/" in url else R({"organic": [{"name": "Swastik", "rating": 4.6, "reviews_cnt": 148, "type": [{"title": "Wellness center"}]}]})
+    assert serp.search({"engine": "google_maps", "q": "Swastik Pune"})["local_results"] == [{"position": 1, "title": "Swastik", "type": "Wellness center", "rating": 4.6, "reviews": 148}]
+
+
+def test_somebody_waiting_is_not_kept_waiting(bright):
+    bright.bright = R(None)
+    with pytest.raises(serp.SerpError):
+        serp.search({"q": "site:linkedin.com/in x"}, patient=False)
+    assert "waited" not in bright.asked and "headers" not in bright.sent
+
+
+def test_no_answer_is_not_called_used_up_and_maps_gets_more_time(bright, monkeypatch):
+    bright.bright = R(None)
+    with pytest.raises(serp.SerpError) as e:
+        serp.search(Q)
+    assert e.value.kind == "failed"
+    given, post = [], serp.requests.post
+    monkeypatch.setattr(serp.requests, "post", lambda url, timeout=None, **k: given.append(timeout) or post(url, timeout=timeout, **k))
+    bright.bright = R({"organic": [{"title": "T"}]})
+    serp.search({"engine": "google_maps", "q": "x"}), serp.search({"engine": "google_maps", "q": "x"}, timeout=20, patient=False)
+    assert given == [90, 20]

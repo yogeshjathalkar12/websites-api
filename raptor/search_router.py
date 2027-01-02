@@ -82,7 +82,7 @@ def search(query: str, location: Optional[str] = None, gl: Optional[str] = None,
         if start:
             params["start"] = start
     try:
-        return serp.search(params, timeout=20)
+        return serp.search(params, timeout=20, patient=False)
     except serp.SerpError as e:
         log.error("Search failed (%s): %s", e.kind, e)
         if e.kind == "used_up":

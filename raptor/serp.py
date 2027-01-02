@@ -9,14 +9,19 @@ Order:
      stops at RESERVE. When that question cannot be answered, Bright Data is not used at all.
   2. SerpAPI: SERPAPI_KEY, then every key in SERPAPI_KEYS (separated by commas). A key with no searches left is rested and the next one is asked.
 Keys are never logged or returned.
+
+What Bright Data is NOT used for: a company's position in Google (search(steady=True)). Compared on 2027-01-02 with SerpAPI's answers for one company, Google
+showed Bright Data's visitors a different first page nearly every time (the company #1 in one and nowhere in the next), so a position read there would be a
+claim we cannot show. Finding companies, Google Maps listings and news were right.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode, urlsplit, quote
 
 import requests
 
@@ -30,6 +35,9 @@ CREDITS_FOR = 300             # seconds an answer about the free searches is tru
 CREDITS_EVERY = 25            # ... and at most this many searches
 REST_EMPTY = 6 * 3600         # a SerpAPI key without searches, or refused, is asked again after this
 REST_BUSY = 300               # a key that is only going too fast
+RETRY_AFTER = 16              # Bright Data refuses the same question for 15 seconds after Google refused it
+COUNTRY = {"india": "in", "united states": "us", "usa": "us", "united kingdom": "gb", "uk": "gb", "nigeria": "ng", "united arab emirates": "ae", "uae": "ae",
+           "singapore": "sg", "australia": "au", "canada": "ca", "germany": "de", "france": "fr", "spain": "es", "south africa": "za", "kenya": "ke"}
 
 _lock = threading.Lock()
 _rest: dict = {}              # key -> time until which it is left alone
@@ -88,7 +96,8 @@ def _take_free(key: str, count: int) -> bool:
 def _bright_urls(params: dict) -> list:
     """The Google address(es) for one question. Google gives ten results a page, so 20 results are two pages (two searches)."""
     engine, q = params.get("engine") or "google", str(params.get("q") or "")
-    extra = {k: params[k] for k in ("gl", "hl") if params.get(k)}
+    gl = params.get("gl") or COUNTRY.get(str(params.get("location") or "").split(",")[-1].strip().lower())      # without it Google answers as in the USA
+    extra = {**({"gl": gl} if gl else {}), "hl": params.get("hl") or "en"}
     if engine == "google_maps":
         return ["https://www.google.com/maps/search/%s/?%s" % (quote(q, safe=""), urlencode({**extra, "brd_json": 1}))]
     base = {"q": q, **extra, "brd_json": 1}
@@ -115,16 +124,32 @@ def _list(data: dict, name: str) -> list:
     return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
 
 
-def _place(p: dict, i: int) -> dict:
+def _link(r: dict) -> str:
+    """The page's own address. Google hides many behind google.com/goto; where Bright Data could not open one, the website's name is still printed
+    beside the result, so the website (without the page) is given. Nothing is given when even that is missing."""
+    link = str(r.get("link") or r.get("url") or "")
+    if link.startswith("/"):
+        link = "https://www.google.com" + link
+    if not re.match(r"https?://(www\.)?google\.[a-z.]+/(goto|url)\?", link):
+        return link
+    m = re.match(r"(https?://)?((?:[\w-]+\.)+[a-zA-Z]{2,})(?![\w+])", str(r.get("display_link") or ""))
+    return ((m.group(1) or "https://") + m.group(2) + "/") if m else ""
+
+
+def _place(p: dict, i: int, rounded: bool = False) -> dict:
+    """`rounded`: the small list inside a web search, where Google writes "1.4K" and Bright Data reads it as 1,400 or as 14,000. Such a count is left out."""
     site = p.get("site") or p.get("website") or p.get("link") or ""
-    site = "" if "google." in str(site).split("?")[0] else site                          # a link to Google Maps is not the company's website
-    kind = p.get("type") or p.get("category")
-    if not kind and isinstance(p.get("categories"), list) and p["categories"]:
-        first = p["categories"][0]
-        kind = first.get("title") if isinstance(first, dict) else first
+    site = "" if "google." in urlsplit(str(site)).netloc or str(site).startswith("/") else site               # Google's own link is not the company's website
+    kind = p.get("type") or p.get("category") or p.get("categories")
+    if isinstance(kind, list):
+        kind = kind[0] if kind else None
+    if isinstance(kind, dict):
+        kind = kind.get("title")
+    reviews = _number(p.get("reviews_cnt") if p.get("reviews_cnt") is not None else p.get("reviews"), int)
+    if rounded and reviews and reviews >= 1000 and reviews % 100 == 0:
+        reviews = None
     out = {"position": i, "title": p.get("name") or p.get("title"), "website": site or None, "phone": p.get("phone"), "address": p.get("address"),
-           "type": kind, "description": p.get("description"), "rating": _number(p.get("rating"), float),
-           "reviews": _number(p.get("reviews_cnt") if p.get("reviews_cnt") is not None else p.get("reviews"), int)}
+           "type": kind, "description": p.get("description"), "rating": _number(p.get("rating"), float), "reviews": reviews}
     return {k: v for k, v in out.items() if v not in (None, "")}
 
 
@@ -136,57 +161,87 @@ def _as_serpapi(params: dict, pages: list) -> dict:
         return {"local_results": [_place(r, i) for i, r in enumerate(rows, 1) if r.get("name") or r.get("title")]}
     if engine == "google_news":
         rows = [r for d in pages for r in (_list(d, "news") or _list(d, "organic"))]
-        return {"news_results": [{"position": i, "title": r.get("title"), "link": r.get("link"), "source": {"name": r.get("source") or ""}, "date": r.get("date") or "",
+        return {"news_results": [{"position": i, "title": r.get("title"), "link": _link(r), "source": {"name": r.get("source") or ""}, "date": r.get("date") or "",
                                   "snippet": r.get("description") or ""} for i, r in enumerate(rows, 1)]}
     organic, seen = [], set()
     for d in pages:
         for r in _list(d, "organic"):
-            link = r.get("link") or r.get("url")
-            if not link or link in seen:
+            link = _link(r)
+            if not link or (link, r.get("title")) in seen:
                 continue
-            seen.add(link)
+            seen.add((link, r.get("title")))
             organic.append({"position": first + len(organic) + 1, "title": r.get("title") or "", "link": link, "displayed_link": r.get("display_link") or "",
                             "snippet": r.get("description") or ""})
     out = {"organic_results": organic}
     top = pages[0]
-    ads = [{"position": i, "title": a.get("title") or "", "link": a.get("link") or "", "displayed_link": a.get("display_link") or "", "description": a.get("description") or ""}
+    ads = [{"position": i, "title": a.get("title") or "", "link": _link(a), "displayed_link": a.get("display_link") or "", "description": a.get("description") or ""}
            for i, a in enumerate([a for d in pages for a in _list(d, "top_ads") + _list(d, "bottom_ads")], 1)]
     if ads:
         out["ads"] = ads
-    pack = [_place(p, i) for i, p in enumerate([p for p in _list(top, "snack_pack") if not p.get("sponsored")], 1)]
+    pack = [_place(p, i, rounded=True) for i, p in enumerate([p for p in _list(top, "snack_pack") if not p.get("sponsored")], 1)]
     if pack:
         out["local_results"] = {"places": pack}
     return out
 
 
-def _ask_bright(params: dict, timeout: float):
+def _bright_page(conf, url: str, timeout: float, patient: bool = True):
+    """One page -> (answer or None, was it only refused for now?)"""
+    body = {"zone": conf[1], "url": url, "format": "raw"}
+    if patient and "site%3A" in url:                                                                 # a search for pages OF one site (a person's profile): the full address is the point.
+        body["headers"], timeout = {"x-unblock-resolve-links": "all"}, max(timeout, 75)  # Opening Google's links takes about a minute, so only then.
+    elif patient and "/maps/" in url:
+        timeout = max(timeout, 90)                                                       # a Maps list often takes 30 to 60 seconds
+    try:
+        r = requests.post(BRIGHT_URL, headers={"Authorization": "Bearer " + conf[0]}, json=body, timeout=timeout)
+        why = str(r.headers.get("x-brd-error-code") or "")
+        data = r.json() if r.status_code == 200 else None
+    except (requests.RequestException, ValueError) as e:
+        why, data = (why if isinstance(e, ValueError) else type(e).__name__), None
+    if isinstance(data, dict) and set(data) & {"organic", "general", "news", "snack_pack", "places"}:
+        return data, False
+    log.warning("Bright Data gave no usable answer (%s)", why[:60] or "no reason given")
+    return None, why in ("captcha", "failed_query_rejected", "verifying", "")
+
+
+def _ask_bright(params: dict, timeout: float, patient: bool = True):
     """-> the answer, or None when Bright Data cannot be used for this (the next service is asked)."""
     conf, urls = _bright(), _bright_urls(params)
     if not conf or not urls or not _take_free(conf[0], len(urls)):
         return None
     pages = []
     for url in urls:
-        try:
-            r = requests.post(BRIGHT_URL, headers={"Authorization": "Bearer " + conf[0]}, json={"zone": conf[1], "url": url, "format": "raw"}, timeout=timeout)
-            data = r.json() if r.status_code == 200 else None
-        except (requests.RequestException, ValueError) as e:
-            log.warning("Bright Data did not answer: %s", type(e).__name__)
-            data = None
-        if not isinstance(data, dict) or not (set(data) & {"organic", "general", "news", "snack_pack", "places"}):
+        data, for_now = _bright_page(conf, url, timeout, patient)
+        if data is None and for_now and patient and not _serpapi_ready():                            # nobody else can answer: wait and ask once more
+            time.sleep(RETRY_AFTER)
+            data, _ = _bright_page(conf, url, timeout) if _take_free(conf[0], 1) else (None, False)
+        if data is None:
             if pages:
                 break                                                                    # the first page is there: better ten results than none
-            log.warning("Bright Data gave no usable answer")
             return None
         pages.append(data)
-    return _as_serpapi(params, pages)
+    out = _as_serpapi(params, pages)
+    if params.get("engine") == "google_maps" and not out["local_results"] and _take_free(conf[0], 1):
+        # Maps opens ONE matching place directly and Bright Data then sends nothing: Google's list of local businesses does have it
+        data, _ = _bright_page(conf, "https://www.google.com/search?" + urlencode({"q": params.get("q") or "", "tbm": "lcl", "hl": "en", "gl": params.get("gl") or "in", "brd_json": 1}), timeout)
+        if data:
+            out = {"local_results": [_place(r, i, rounded=True) for i, r in enumerate(_list(data, "organic") or _list(data, "snack_pack"), 1) if r.get("name") or r.get("title")]}
+    return out
 
 
 # ---- SerpAPI ----------------------------------------------------------------------------------------------------------------------------------
 
+def _serpapi_ready() -> bool:
+    now = time.monotonic()
+    return any(_rest.get(k, 0) <= now for k in serpapi_keys())
+
+
 def _ask_serpapi(params: dict, timeout: float) -> dict:
     keys = serpapi_keys()
     if not keys:
-        raise SerpError("used_up" if _bright() else "not_set", "The free searches of this month are used up." if _bright() else "Search is not set up on the server yet.")
+        if not _bright():
+            raise SerpError("not_set", "Search is not set up on the server yet.")
+        empty = (_credits["left"] or 0) - _credits["since"] <= RESERVE
+        raise SerpError("used_up" if empty else "failed", "The free searches of this month are used up." if empty else "The search service did not answer.")
     now, problem = time.monotonic(), None
     for key in keys:
         if _rest.get(key, 0) > now:
@@ -213,9 +268,10 @@ def _ask_serpapi(params: dict, timeout: float) -> dict:
     raise SerpError("used_up", problem or "The searches of this month are used up.")
 
 
-def search(params: dict, timeout: float = 30.0) -> dict:
-    """One question to Google. `params` are SerpAPI's (engine, q, location, gl, start, num). Raises SerpError with a plain-words reason."""
+def search(params: dict, timeout: float = 30.0, steady: bool = False, patient: bool = True) -> dict:
+    """One question to Google. `steady`: the order of the results will be told to somebody, so only SerpAPI may answer.
+    `patient=False`: somebody is waiting (the desktop app gives up after 15 seconds), so nothing is asked twice or the slow way. `params` are SerpAPI's (engine, q, location, gl, start, num). Raises SerpError with a plain-words reason."""
     if not configured():
         raise SerpError("not_set", "Search is not set up on the server yet.")
-    answer = _ask_bright(params, timeout)
+    answer = None if steady else _ask_bright(params, timeout, patient)
     return answer if answer is not None else _ask_serpapi(params, timeout)
