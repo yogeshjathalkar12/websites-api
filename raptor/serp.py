@@ -54,8 +54,8 @@ class SerpError(Exception):
 
 def serpapi_keys() -> list:
     out = []
-    for k in [os.getenv("SERPAPI_KEY") or ""] + (os.getenv("SERPAPI_KEYS") or "").split(","):
-        k = k.strip()
+    for k in ((os.getenv("SERPAPI_KEY") or "") + "," + (os.getenv("SERPAPI_KEYS") or "")).split(","):        # several keys may stand in either
+        k = k.strip().strip("\"'")
         if k and k not in out:
             out.append(k)
     return out

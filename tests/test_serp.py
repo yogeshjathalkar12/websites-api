@@ -233,3 +233,9 @@ def test_no_answer_is_not_called_used_up_and_maps_gets_more_time(bright, monkeyp
     bright.bright = R({"organic": [{"title": "T"}]})
     serp.search({"engine": "google_maps", "q": "x"}), serp.search({"engine": "google_maps", "q": "x"}, timeout=20, patient=False)
     assert given == [90, 20]
+
+
+def test_several_keys_may_also_stand_in_the_old_setting(web, monkeypatch):
+    monkeypatch.setenv("SERPAPI_KEY", 'a, "b",')
+    web.serp["a"] = OUT
+    assert serp.serpapi_keys() == ["a", "b"] and serp.search(Q)["organic_results"][0]["title"] == "b"
