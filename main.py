@@ -32,6 +32,7 @@ from raptor.crm.automations_router import router as automations_router
 from raptor.chat_alerts import router as chat_alerts_router
 from raptor.crm.quote_mail_router import router as quote_mail_router
 from raptor.plan_checkout import router as plan_checkout_router
+from raptor.data_lookup import router as data_lookup_router
 from raptor.crm.calendar_router import router as calendar_router
 from raptor.crm.public_api_router import router as crm_public_api_router
 from raptor.crm.booking_mail_router import router as booking_mail_router
@@ -131,6 +132,7 @@ app.include_router(raptor_relay_router, prefix="/api/raptor", tags=["Raptor - Mo
 # Web search for the desktop app (the SerpAPI key stays on the server): GET /api/raptor/search?query=... with the user's Supabase token.
 app.include_router(raptor_search_router, prefix="/api/raptor/search", tags=["Raptor - Search"])
 # Company Audit: a report on a company's website, domain, email set-up and visibility (raptor/audit/); every finding is measured and shows how to verify it.
+app.include_router(data_lookup_router, prefix="/api/raptor/data", tags=["Raptor - Data lookups"])
 app.include_router(audit_router, prefix="/api/raptor/audit", tags=["Raptor - Company Audit"])
 app.include_router(chat_alerts_router, prefix="/api/raptor/chat", tags=["Raptor - Slack and Teams"])
 app.include_router(quote_mail_router, prefix="/api/raptor/quote-mail", tags=["Raptor - Quote email"])
