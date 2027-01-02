@@ -1,5 +1,5 @@
 """raptor/audit/search.py: "Local visibility": where the company shows up when a customer searches, who pays for ads on those searches, its Google
-reviews, and recent news. Read from Google's own results through SerpAPI (the key lives on this server: SERPAPI_KEY).
+reviews, and recent news. Read from Google's own results through a search service (raptor/serp.py; the keys live on this server).
 
 What is promised, and how:
   - A ranking is a snapshot. Every one records the exact search, the place it was searched from, and the date, and the report says so.
@@ -18,14 +18,12 @@ import threading
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-import httpx
-
+from .. import serp as services
 from .common import check, registrable, unknown
 
 log = logging.getLogger("raptor_audit_search")
 
 S = "visibility"
-SERPAPI_URL = "https://serpapi.com/search.json"
 RESULTS = 20                       # how deep a ranking is read ("not in the top 20")
 DAILY_QUOTA = int(os.getenv("AUDIT_SEARCHES_PER_DAY", "300"))      # all audits together, so one busy day cannot use up the shared search plan
 
@@ -49,19 +47,15 @@ def _take_quota() -> bool:
 
 
 def _serp(params: dict) -> dict:
-    """One SerpAPI search. Raises SearchUnavailable with a plain-words reason."""
-    key = os.getenv("SERPAPI_KEY")
-    if not key:
+    """One search. Raises SearchUnavailable with a plain-words reason."""
+    if not services.configured():
         raise SearchUnavailable("Google search is not set up yet: its search key (SERPAPI_KEY) is missing, so rankings, ratings, news and the market view cannot be read.")
     if not _take_quota():
         raise SearchUnavailable("Today's audit search allowance has been used up. It resets tomorrow.")
     try:
-        r = httpx.get(SERPAPI_URL, params={**params, "api_key": key}, timeout=30.0)
-    except httpx.HTTPError as e:
-        raise SearchUnavailable("The search service did not answer (%s)." % type(e).__name__)
-    if r.status_code != 200:
-        raise SearchUnavailable("The search service answered HTTP %d." % r.status_code)
-    data = r.json()
+        data = services.search(params)
+    except services.SerpError as e:
+        raise SearchUnavailable(str(e))
     if data.get("error") and "hasn't returned any results" not in data["error"].lower() and "no results" not in data["error"].lower():
         raise SearchUnavailable("The search service said: %s" % str(data["error"])[:120])
     return data
@@ -119,7 +113,7 @@ def _reviews(company: str, city: str, reg: str, serp):
     try:
         data = serp({"engine": "google_maps", "type": "search", "q": q})
     except SearchUnavailable as e:
-        return unknown("google_reviews", S, "Google reviews", str(e), source="Google Maps results via SerpAPI")
+        return unknown("google_reviews", S, "Google reviews", str(e), source="Google Maps results")
     candidates = []
     if isinstance(data.get("place_results"), dict):
         candidates.append(data["place_results"])
@@ -132,7 +126,7 @@ def _reviews(company: str, city: str, reg: str, serp):
             how, match = "name", named[0]
     if match is None or match.get("rating") is None:
         return unknown("google_reviews", S, "Google reviews", "No Google Maps listing could be matched to this company with confidence, so no rating is shown.",
-                       source="Google Maps results via SerpAPI for '%s'" % q, verify="Search the company on Google Maps and read its rating.")
+                       source="Google Maps results for '%s'" % q, verify="Search the company on Google Maps and read its rating.")
     rating, count = float(match["rating"]), int(match.get("reviews") or 0)
     status = "pass" if rating >= 4.0 and count >= 20 else "issue" if rating < 3.5 else "warn"
     why = []
@@ -142,7 +136,7 @@ def _reviews(company: str, city: str, reg: str, serp):
         why.append("only %d review%s, which is few for customers to trust" % (count, "" if count == 1 else "s"))
     return check("google_reviews", S, "Google reviews", status, value="%.1f stars from %d review%s" % (rating, count, "" if count == 1 else "s"), weight=2 if status != "pass" else 1, priority=36,
                  detail=("Matched by its website. " if how == "website" else "Matched by exact name only, so please confirm this is the right listing. ") + ("; ".join(why).capitalize() + "." if why else "A healthy rating and enough reviews."),
-                 source="Google Maps listing '%s' via SerpAPI" % (match.get("title") or q), verify="Search '%s' on Google Maps and read the rating." % q,
+                 source="Google Maps listing '%s'" % (match.get("title") or q), verify="Search '%s' on Google Maps and read the rating." % q,
                  fix="" if status == "pass" else "Ask happy customers for Google reviews and reply to every review.",
                  raptor="Raptor's follow-up sequences can ask for a Google review after a sale." if status != "pass" else "",
                  evidence={"place": match.get("title"), "rating": rating, "reviews": count, "matched_by": how})
@@ -152,13 +146,13 @@ def _news(company: str, serp):
     try:
         data = serp({"engine": "google_news", "q": '"%s"' % company})
     except SearchUnavailable as e:
-        return unknown("news", S, "Recent news", str(e), source="Google News via SerpAPI")
+        return unknown("news", S, "Recent news", str(e), source="Google News")
     items = [n for n in (data.get("news_results") or []) if isinstance(n, dict)][:5]
     if not items:
-        return check("news", S, "Recent news", "info", value="none found", priority=88, detail="No recent news articles naming the company were found.", source="Google News via SerpAPI",
+        return check("news", S, "Recent news", "info", value="none found", priority=88, detail="No recent news articles naming the company were found.", source="Google News",
                      verify="Search the company name on news.google.com.")
     lines = ["%s (%s%s)" % ((n.get("title") or "")[:90], (n.get("source") or {}).get("name") if isinstance(n.get("source"), dict) else n.get("source") or "", (", " + n["date"]) if n.get("date") else "") for n in items]
-    return check("news", S, "Recent news", "info", value="%d article(s)" % len(items), priority=88, detail="; ".join(lines), source="Google News via SerpAPI", verify="Search the company name on news.google.com.",
+    return check("news", S, "Recent news", "info", value="%d article(s)" % len(items), priority=88, detail="; ".join(lines), source="Google News", verify="Search the company name on news.google.com.",
                  evidence=[{"title": n.get("title"), "link": n.get("link"), "date": n.get("date")} for n in items])
 
 
@@ -199,11 +193,11 @@ def run(inputs: dict, serp=None):
         if row["kind"] == "brand":
             status = "pass" if pos == 1 else "warn" if pos and pos <= 5 else "issue" if pos is None else "warn"
             out.append(check("rank_brand", S, "Found when searching its own name", status, value=("#%d" % pos) if pos else "not in the top %d" % RESULTS, weight=2, priority=34,
-                             detail=detail, source="Google results via SerpAPI", verify=verify, fix="" if status == "pass" else "Make sure the website, Google Business Profile and social pages use the exact company name.", evidence=row))
+                             detail=detail, source="Google results", verify=verify, fix="" if status == "pass" else "Make sure the website, Google Business Profile and social pages use the exact company name.", evidence=row))
         else:
             status = "pass" if pos and pos <= 3 else "warn" if pos and pos <= 10 else "warn" if pos else "issue"
             out.append(check("rank_" + _norm(row["query"]).replace(" ", "_")[:40], S, "Ranking for '%s'" % row["query"], status, value=("#%d" % pos) if pos else "not in the top %d" % RESULTS, weight=2 if status == "issue" else 1,
-                             priority=35, detail=detail, source="Google results via SerpAPI", verify=verify,
+                             priority=35, detail=detail, source="Google results", verify=verify,
                              fix="" if status == "pass" else "Create a page that answers this search and earn local links and reviews.", evidence=row))
 
     if rankings:
@@ -214,9 +208,9 @@ def run(inputs: dict, serp=None):
                          value="ads on %d of %d searches" % (len(n_ads), len(rankings)),
                          detail=("Advertisers paying to appear: %s. " % ", ".join(others[:8]) if others else "No paid ads were shown on these searches. ") +
                                 ("This company's own ads appeared for: %s." % ", ".join(own) if own else "No ads from this company were seen.") + " Ads change by hour; this is a snapshot from %s." % when,
-                         source="Google results via SerpAPI", verify="Search the same phrases on Google and look for results marked 'Sponsored'.", evidence=[{"query": r["query"], "advertisers": r["advertisers"]} for r in rankings]))
+                         source="Google results", verify="Search the same phrases on Google and look for results marked 'Sponsored'.", evidence=[{"query": r["query"], "advertisers": r["advertisers"]} for r in rankings]))
     elif reason:
-        out.append(unknown("rank_brand", S, "Search rankings", reason, source="Google results via SerpAPI"))
+        out.append(unknown("rank_brand", S, "Search rankings", reason, source="Google results"))
     if not inputs.get("keywords") and rankings:
         out.append(check("keywords_hint", S, "Search keywords", "info", value="none entered", priority=95,
                          detail="Only the company's own name was searched. Enter up to 5 phrases customers would search (for example 'warehouse robots Pune') to see how it ranks for them.", source="Audit inputs"))

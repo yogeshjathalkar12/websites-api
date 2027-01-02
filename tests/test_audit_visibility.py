@@ -83,7 +83,7 @@ def test_the_daily_search_allowance_is_enforced(monkeypatch):
     monkeypatch.setenv("SERPAPI_KEY", "k")
     monkeypatch.setattr(search, "DAILY_QUOTA", 1)
     search._quota.update({"day": None, "used": 0})
-    monkeypatch.setattr(search.httpx, "get", lambda *a, **k: type("R", (), {"status_code": 200, "json": lambda self: {"organic_results": []}})())
+    monkeypatch.setattr(search.services.requests, "get", lambda *a, **k: type("R", (), {"status_code": 200, "json": lambda self: {"organic_results": []}})())
     search._serp({"engine": "google", "q": "x"})
     with pytest.raises(search.SearchUnavailable) as e:
         search._serp({"engine": "google", "q": "y"})

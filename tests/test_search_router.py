@@ -11,27 +11,28 @@ from fastapi.testclient import TestClient
 
 from tests.test_whatsapp_crm_dispatch import ACCOUNT  # noqa: F401,I001  (importing it sets the encryption keys the app needs before main is imported)
 from raptor import search_router as sr
+from raptor import serp
 
 
 class Reply:
     def __init__(self, body=None, fail=False):
-        self._body, self._fail = body or {"organic_results": [{"title": "Acme", "link": "https://acme.example", "snippet": "robots"}]}, fail
+        self._body = body or {"organic_results": [{"title": "Acme", "link": "https://acme.example", "snippet": "robots"}]}
+        self.status_code = 502 if fail else 200
 
     def json(self):
         return self._body
-
-    def raise_for_status(self):
-        if self._fail:
-            raise requests.HTTPError("502")
 
 
 @pytest.fixture(autouse=True)
 def env(monkeypatch):
     monkeypatch.setenv("SERPAPI_KEY", "serp-key")
+    for name in ("SERPAPI_KEYS", "BRIGHTDATA_API_KEY", "BRIGHTDATA_ZONE"):
+        monkeypatch.delenv(name, raising=False)
+    serp._rest.clear()
     sr._calls.clear()
     monkeypatch.setattr(sr, "require_feature", lambda user_id, feature, message=None: None)      # the plan check has its own test below
     seen = []
-    monkeypatch.setattr(sr.requests, "get", lambda url, params=None, timeout=None: (seen.append((url, params, timeout)), Reply())[1])
+    monkeypatch.setattr(serp.requests, "get", lambda url, params=None, timeout=None: (seen.append((url, params, timeout)), Reply())[1])
     return seen
 
 
@@ -39,7 +40,7 @@ def test_a_signed_in_user_gets_the_search_results_and_the_key_goes_only_to_serpa
     out = sr.search("warehouse robots pune", user_id="u1")
     assert out["organic_results"][0]["link"] == "https://acme.example"
     url, params, timeout = env[0]
-    assert url == sr.SERPAPI_URL and params == {"q": "warehouse robots pune", "api_key": "serp-key"} and timeout
+    assert url == serp.SERPAPI_URL and params == {"q": "warehouse robots pune", "api_key": "serp-key"} and timeout
 
 
 def test_a_plan_without_the_desktop_engine_cannot_spend_searches(env, monkeypatch):
@@ -71,14 +72,14 @@ def test_a_server_without_the_key_says_so_and_calls_nothing(env, monkeypatch):
 
 
 def test_a_failing_search_service_gives_a_clean_502(monkeypatch):
-    monkeypatch.setattr(sr.requests, "get", lambda *a, **k: Reply(fail=True))
+    monkeypatch.setattr(serp.requests, "get", lambda *a, **k: Reply(fail=True))
     with pytest.raises(HTTPException) as e:
         sr.search("x", user_id="u1")
     assert e.value.status_code == 502
 
     def boom(*a, **k):
         raise requests.ConnectionError("down")
-    monkeypatch.setattr(sr.requests, "get", boom)
+    monkeypatch.setattr(serp.requests, "get", boom)
     with pytest.raises(HTTPException) as e:
         sr.search("x", user_id="u1")
     assert e.value.status_code == 502

@@ -1,30 +1,28 @@
 """raptor/search_router.py: web search for the Raptor desktop app (prospect search, email and person finders, competitor radar).
 
-The search key (SerpAPI) lives here on the server so it never ships inside the desktop app. Who may search: a signed-in Raptor user, checked
+The search keys (raptor/serp.py: Bright Data, then SerpAPI) live here on the server so they never ship inside the desktop app. Who may search: a signed-in Raptor user, checked
 by the same Supabase sign-in check every other Raptor route uses (raptor_auth.get_current_user). Each user is limited per minute and per day so
 one account cannot drain the shared search quota.
 
 Mounted at /api/raptor/search:  GET /api/raptor/search?query=...   with   Authorization: Bearer <the user's Supabase token>
-Returns SerpAPI's JSON unchanged (the desktop reads organic_results, ads, etc.).
+Returns SerpAPI's JSON, or Bright Data's answer written the same way (the desktop reads organic_results, ads, local_results).
 
-Needs one environment variable on this service: SERPAPI_KEY.
+Needs on this service: BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE, or SERPAPI_KEY (more keys: SERPAPI_KEYS), or both.
 """
 import logging
-import os
 import threading
 import time
 from typing import Optional
 
-import requests
 from fastapi import APIRouter, Depends, HTTPException
 
+from . import serp
 from .utility.raptor_auth import get_current_user, require_feature
 
 log = logging.getLogger("raptor_search")
 
 router = APIRouter()
 
-SERPAPI_URL = "https://serpapi.com/search.json"
 PER_MINUTE = 40
 PER_DAY = 600
 MAX_QUERY = 500
@@ -66,28 +64,27 @@ def search(query: str, location: Optional[str] = None, gl: Optional[str] = None,
         raise HTTPException(status_code=400, detail="Unknown search engine")
     start = start if isinstance(start, int) and 0 < start <= MAX_START else None
 
-    key = os.getenv("SERPAPI_KEY")
-    if not key:
+    if not serp.configured():
         raise HTTPException(status_code=500, detail="Search is not set up on the server yet.")
 
     # searches cost money: only plans with the desktop engine (and the earlier plans) may make them
     require_feature(user_id, "desktop_engine", "Prospect search is part of Raptor Core and above. See https://shoonyaorigins.com/ventures/raptor/pricing/")
     _check_limits(user_id, time.monotonic())
 
+    params = {"q": query}
+    if engine == "maps":
+        params.update({"engine": "google_maps", "type": "search"})
+    else:
+        if location:
+            params["location"] = location
+        if gl:
+            params["gl"] = gl
+        if start:
+            params["start"] = start
     try:
-        params = {"q": query, "api_key": key}
-        if engine == "maps":
-            params.update({"engine": "google_maps", "type": "search"})
-        else:
-            if location:
-                params["location"] = location
-            if gl:
-                params["gl"] = gl
-            if start:
-                params["start"] = start
-        response = requests.get(SERPAPI_URL, params=params, timeout=20)
-        response.raise_for_status()
-    except requests.RequestException as e:
-        log.error("SerpAPI request failed: %s", e)
+        return serp.search(params, timeout=20)
+    except serp.SerpError as e:
+        log.error("Search failed (%s): %s", e.kind, e)
+        if e.kind == "used_up":
+            raise HTTPException(status_code=503, detail="Raptor's searches for this month are used up. Please try again later.")
         raise HTTPException(status_code=502, detail="Upstream search request failed")
-    return response.json()
